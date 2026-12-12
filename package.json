@@ -1,0 +1,202 @@
+{
+  "name": "flops_agent_js",
+  "version": "0.3.0",
+  "description": "Service-style agent kernel for runs, sessions, tools, suspension, and recovery (native TypeScript/JavaScript port of Python flops_agent v0.3.0)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./flops_agent": {
+      "types": "./dist/flops_agent/index.d.ts",
+      "import": "./dist/flops_agent/index.js"
+    },
+    "./wire": {
+      "types": "./dist/flops_agent/wire.d.ts",
+      "import": "./dist/flops_agent/wire.js"
+    },
+    "./crypto": {
+      "types": "./dist/flops_agent/crypto/index.d.ts",
+      "import": "./dist/flops_agent/crypto/index.js"
+    },
+    "./crypto/aes": {
+      "types": "./dist/flops_agent/crypto/aes.d.ts",
+      "import": "./dist/flops_agent/crypto/aes.js"
+    },
+    "./crypto/field_crypto": {
+      "types": "./dist/flops_agent/crypto/field_crypto.d.ts",
+      "import": "./dist/flops_agent/crypto/field_crypto.js"
+    },
+    "./crypto/transport": {
+      "types": "./dist/flops_agent/crypto/transport.d.ts",
+      "import": "./dist/flops_agent/crypto/transport.js"
+    },
+    "./entities": {
+      "types": "./dist/flops_agent/entities/index.d.ts",
+      "import": "./dist/flops_agent/entities/index.js"
+    },
+    "./entities/agent": {
+      "types": "./dist/flops_agent/entities/agent.d.ts",
+      "import": "./dist/flops_agent/entities/agent.js"
+    },
+    "./entities/contracts": {
+      "types": "./dist/flops_agent/entities/contracts.d.ts",
+      "import": "./dist/flops_agent/entities/contracts.js"
+    },
+    "./entities/events": {
+      "types": "./dist/flops_agent/entities/events.d.ts",
+      "import": "./dist/flops_agent/entities/events.js"
+    },
+    "./entities/query": {
+      "types": "./dist/flops_agent/entities/query.d.ts",
+      "import": "./dist/flops_agent/entities/query.js"
+    },
+    "./entities/session": {
+      "types": "./dist/flops_agent/entities/session.d.ts",
+      "import": "./dist/flops_agent/entities/session.js"
+    },
+    "./engine": {
+      "types": "./dist/flops_agent/engine/index.d.ts",
+      "import": "./dist/flops_agent/engine/index.js"
+    },
+    "./engine/stream": {
+      "types": "./dist/flops_agent/engine/stream.d.ts",
+      "import": "./dist/flops_agent/engine/stream.js"
+    },
+    "./engine/interaction": {
+      "types": "./dist/flops_agent/engine/interaction.d.ts",
+      "import": "./dist/flops_agent/engine/interaction.js"
+    },
+    "./engine/execution": {
+      "types": "./dist/flops_agent/engine/execution.d.ts",
+      "import": "./dist/flops_agent/engine/execution.js"
+    },
+    "./engine/runtime": {
+      "types": "./dist/flops_agent/engine/runtime.d.ts",
+      "import": "./dist/flops_agent/engine/runtime.js"
+    },
+    "./engine/runner": {
+      "types": "./dist/flops_agent/engine/runner.d.ts",
+      "import": "./dist/flops_agent/engine/runner.js"
+    },
+    "./engine/compaction": {
+      "types": "./dist/flops_agent/engine/compaction.d.ts",
+      "import": "./dist/flops_agent/engine/compaction.js"
+    },
+    "./engine/stable_compaction": {
+      "types": "./dist/flops_agent/engine/stable_compaction.d.ts",
+      "import": "./dist/flops_agent/engine/stable_compaction.js"
+    },
+    "./executor": {
+      "types": "./dist/flops_agent/executor/index.d.ts",
+      "import": "./dist/flops_agent/executor/index.js"
+    },
+    "./executor/protocol": {
+      "types": "./dist/flops_agent/executor/protocol.d.ts",
+      "import": "./dist/flops_agent/executor/protocol.js"
+    },
+    "./executor/link": {
+      "types": "./dist/flops_agent/executor/link.d.ts",
+      "import": "./dist/flops_agent/executor/link.js"
+    },
+    "./providers": {
+      "types": "./dist/flops_agent/providers/index.d.ts",
+      "import": "./dist/flops_agent/providers/index.js"
+    },
+    "./providers/openai": {
+      "types": "./dist/flops_agent/providers/openai.d.ts",
+      "import": "./dist/flops_agent/providers/openai.js"
+    },
+    "./safety": {
+      "types": "./dist/flops_agent/safety/index.d.ts",
+      "import": "./dist/flops_agent/safety/index.js"
+    },
+    "./safety/inspector": {
+      "types": "./dist/flops_agent/safety/inspector.d.ts",
+      "import": "./dist/flops_agent/safety/inspector.js"
+    },
+    "./seams": {
+      "types": "./dist/flops_agent/seams/index.d.ts",
+      "import": "./dist/flops_agent/seams/index.js"
+    },
+    "./seams/database": {
+      "types": "./dist/flops_agent/seams/database.d.ts",
+      "import": "./dist/flops_agent/seams/database.js"
+    },
+    "./seams/run_store": {
+      "types": "./dist/flops_agent/seams/run_store.d.ts",
+      "import": "./dist/flops_agent/seams/run_store.js"
+    },
+    "./seams/inbox": {
+      "types": "./dist/flops_agent/seams/inbox.d.ts",
+      "import": "./dist/flops_agent/seams/inbox.js"
+    },
+    "./seams/executor": {
+      "types": "./dist/flops_agent/seams/executor.d.ts",
+      "import": "./dist/flops_agent/seams/executor.js"
+    },
+    "./seams/llm_client": {
+      "types": "./dist/flops_agent/seams/llm_client.d.ts",
+      "import": "./dist/flops_agent/seams/llm_client.js"
+    },
+    "./seams/session_store": {
+      "types": "./dist/flops_agent/seams/session_store.d.ts",
+      "import": "./dist/flops_agent/seams/session_store.js"
+    },
+    "./seams/compaction_store": {
+      "types": "./dist/flops_agent/seams/compaction_store.d.ts",
+      "import": "./dist/flops_agent/seams/compaction_store.js"
+    },
+    "./tools": {
+      "types": "./dist/flops_agent/tools/index.d.ts",
+      "import": "./dist/flops_agent/tools/index.js"
+    },
+    "./tools/registry": {
+      "types": "./dist/flops_agent/tools/registry.d.ts",
+      "import": "./dist/flops_agent/tools/registry.js"
+    },
+    "./tools/dispatch": {
+      "types": "./dist/flops_agent/tools/dispatch.d.ts",
+      "import": "./dist/flops_agent/tools/dispatch.js"
+    },
+    "./tools/schema": {
+      "types": "./dist/flops_agent/tools/schema.d.ts",
+      "import": "./dist/flops_agent/tools/schema.js"
+    },
+    "./tools/ask_user": {
+      "types": "./dist/flops_agent/tools/ask_user.d.ts",
+      "import": "./dist/flops_agent/tools/ask_user.js"
+    },
+    "./tools/navigation": {
+      "types": "./dist/flops_agent/tools/navigation.d.ts",
+      "import": "./dist/flops_agent/tools/navigation.js"
+    },
+    "./tools/on_executor": {
+      "types": "./dist/flops_agent/tools/on_executor.d.ts",
+      "import": "./dist/flops_agent/tools/on_executor.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  },
+  "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e"
+}
