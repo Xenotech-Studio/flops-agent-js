@@ -2,7 +2,20 @@
   "name": "flops_agent_js",
   "version": "0.3.0",
   "description": "Service-style agent kernel for runs, sessions, tools, suspension, and recovery (native TypeScript/JavaScript port of Python flops_agent v0.3.0)",
+  "author": "Xenotech Studio",
   "license": "MIT",
+  "keywords": [
+    "agent",
+    "llm",
+    "framework",
+    "streaming",
+    "sse",
+    "flops-agent",
+    "typescript"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -182,16 +195,20 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE",
+    "docs/parity-matrix.md"
   ],
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "devDependencies": {
     "@types/node": "^20.17.0",

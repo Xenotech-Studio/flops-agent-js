@@ -1,6 +1,6 @@
 # `flops_agent_js` ↔ Python `flops_agent` v0.3.0 Parity Matrix
 
-This document records the 1:1 structural, API, behavioral, and runtime-adaptation mapping between Python `flops_agent` (v0.3.0, `/home/ubuntu/flowseries/flops-agent/src/flops_agent`) and native TypeScript `flops_agent_js` (`src/flops_agent`).
+This document records the 1:1 structural, API, behavioral, and runtime-adaptation mapping between Python `flops_agent` v0.3.0 ([Xenotech-Studio/flops-agent](https://github.com/Xenotech-Studio/flops-agent), `src/flops_agent`) and native TypeScript `flops_agent_js` (`src/flops_agent`).
 
 ## 1. Directory & Module Mapping (1:1)
 
