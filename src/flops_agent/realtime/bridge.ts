@@ -202,13 +202,13 @@ function _batchAllAnswered(batch: _ToolBatch): boolean {
 
 class _WakeSignal {
   private _set = false;
-  private _resolvers: Array<() => void> = [];
+  private _resolvers = new Set<() => void>();
 
   set(): void {
     this._set = true;
-    if (this._resolvers.length > 0) {
-      const list = this._resolvers;
-      this._resolvers = [];
+    if (this._resolvers.size > 0) {
+      const list = Array.from(this._resolvers);
+      this._resolvers.clear();
       for (const resolve of list) {
         resolve();
       }
@@ -219,13 +219,26 @@ class _WakeSignal {
     this._set = false;
   }
 
-  wait(): Promise<void> {
+  get waiter_count(): number {
+    return this._resolvers.size;
+  }
+
+  waitCancellable(): { promise: Promise<void>; cancel: () => void } {
     if (this._set) {
-      return Promise.resolve();
+      return { promise: Promise.resolve(), cancel: () => {} };
     }
-    return new Promise<void>((resolve) => {
-      this._resolvers.push(resolve);
+    let resolver: (() => void) | null = null;
+    const promise = new Promise<void>((resolve) => {
+      resolver = resolve;
+      this._resolvers.add(resolve);
     });
+    const cancel = () => {
+      if (resolver !== null) {
+        this._resolvers.delete(resolver);
+        resolver = null;
+      }
+    };
+    return { promise, cancel };
   }
 }
 
@@ -935,6 +948,7 @@ export class RealtimeSessionBridge implements AsyncIterable<RealtimeOutputEvent>
     const session = this._session;
     const sessionIter = session.events()[Symbol.asyncIterator]();
     let pendingNext: Promise<IteratorResult<RealtimeOutputEvent>> | null = null;
+    let cancelWake: (() => void) | null = null;
 
     try {
       while (true) {
@@ -954,13 +968,17 @@ export class RealtimeSessionBridge implements AsyncIterable<RealtimeOutputEvent>
           pendingNext.catch(() => {});
         }
 
+        const wakeWait = wake.waitCancellable();
+        cancelWake = wakeWait.cancel;
         const winner = await Promise.race([
           pendingNext.then(
             (res) => ({ kind: "next" as const, res, err: null as unknown }),
             (err: unknown) => ({ kind: "next_err" as const, res: null, err }),
           ),
-          wake.wait().then(() => ({ kind: "wake" as const, res: null, err: null })),
+          wakeWait.promise.then(() => ({ kind: "wake" as const, res: null, err: null })),
         ]);
+        cancelWake();
+        cancelWake = null;
 
         if (winner.kind === "wake") {
           while (true) {
@@ -1052,15 +1070,30 @@ export class RealtimeSessionBridge implements AsyncIterable<RealtimeOutputEvent>
         }
       }
     } finally {
-      if (typeof sessionIter.return === "function") {
-        try {
-          await sessionIter.return();
-        } catch {
-          // ignore
-        }
+      if (cancelWake !== null) {
+        cancelWake();
+        cancelWake = null;
       }
       this._events_consumer_active = false;
       this._side_wake = null;
+      if (typeof sessionIter.return === "function") {
+        if (pendingNext === null) {
+          try {
+            await sessionIter.return();
+          } catch {
+            // ignore
+          }
+        } else {
+          // Do NOT deadlock consumer break() waiting on an idle socket recv_text();
+          // detach return() to run cleanly once the in-flight next() settles.
+          pendingNext.then(
+            () => {
+              sessionIter.return?.().catch(() => {});
+            },
+            () => {},
+          );
+        }
+      }
     }
   }
 

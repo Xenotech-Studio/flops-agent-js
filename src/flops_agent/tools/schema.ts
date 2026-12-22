@@ -65,11 +65,60 @@ export interface ParsedCallableSignature {
   has_object_rest: boolean;
 }
 
+function _splitTopLevelComma(input: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let inStr: string | null = null;
+  let cur = "";
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (inStr) {
+      cur += ch;
+      if (ch === "\\" && i + 1 < input.length) {
+        cur += input[++i]!;
+      } else if (ch === inStr) {
+        inStr = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      inStr = ch;
+      cur += ch;
+    } else if (ch === "(" || ch === "[" || ch === "{") {
+      depth += 1;
+      cur += ch;
+    } else if (ch === ")" || ch === "]" || ch === "}") {
+      depth -= 1;
+      cur += ch;
+    } else if (ch === "," && depth === 0) {
+      out.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) {
+    out.push(cur.trim());
+  }
+  return out;
+}
+
 /**
  * Parse a JS function's parameter header (comments/defaults ignored cleanly).
  */
 export function parse_callable_signature(fn: AnyCallable): ParsedCallableSignature {
   const src = Function.prototype.toString.call(fn).trim();
+  // Check bare single-parameter arrow function FIRST (e.g. `city => helper(a, b)`)
+  // so `indexOf("(")` never captures parentheses inside the function body!
+  const arrowSingle = src.match(/^(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>/);
+  if (arrowSingle && arrowSingle[1]) {
+    return {
+      kind: "positional",
+      params: [{ name: arrowSingle[1], has_default: false, is_rest: false }],
+      has_object_rest: false,
+    };
+  }
+
   let paramStr = "";
   const openIdx = src.indexOf("(");
   if (openIdx >= 0) {
@@ -129,14 +178,6 @@ export function parse_callable_signature(fn: AnyCallable): ParsedCallableSignatu
       paramStr = src.slice(openIdx + 1, closeIdx);
     }
   } else {
-    const arrowSingle = src.match(/^(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>/);
-    if (arrowSingle && arrowSingle[1]) {
-      return {
-        kind: "positional",
-        params: [{ name: arrowSingle[1], has_default: false, is_rest: false }],
-        has_object_rest: false,
-      };
-    }
     return { kind: "empty", params: [], has_object_rest: false };
   }
 
@@ -145,26 +186,7 @@ export function parse_callable_signature(fn: AnyCallable): ParsedCallableSignatu
     return { kind: "empty", params: [], has_object_rest: false };
   }
 
-  const parts: string[] = [];
-  let depth = 0;
-  let cur = "";
-  for (const ch of cleaned) {
-    if (ch === "(" || ch === "[" || ch === "{") {
-      depth += 1;
-      cur += ch;
-    } else if (ch === ")" || ch === "]" || ch === "}") {
-      depth -= 1;
-      cur += ch;
-    } else if (ch === "," && depth === 0) {
-      parts.push(cur.trim());
-      cur = "";
-    } else {
-      cur += ch;
-    }
-  }
-  if (cur.trim()) {
-    parts.push(cur.trim());
-  }
+  const parts = _splitTopLevelComma(cleaned);
 
   // First parameter is destructured `{ a, b = 1, ...rest }`
   if (parts[0] && parts[0].startsWith("{")) {
@@ -172,17 +194,7 @@ export function parse_callable_signature(fn: AnyCallable): ParsedCallableSignatu
     let has_object_rest = false;
     const innerMatch = parts[0].match(/^\{([\s\S]*)\}/);
     if (innerMatch && innerMatch[1]) {
-      const inner = innerMatch[1];
-      const keys: string[] = [];
-      let d = 0;
-      let buf = "";
-      for (const ch of inner) {
-        if (ch === "(" || ch === "[" || ch === "{") { d++; buf += ch; }
-        else if (ch === ")" || ch === "]" || ch === "}") { d--; buf += ch; }
-        else if (ch === "," && d === 0) { keys.push(buf.trim()); buf = ""; }
-        else { buf += ch; }
-      }
-      if (buf.trim()) keys.push(buf.trim());
+      const keys = _splitTopLevelComma(innerMatch[1]);
       for (const kt of keys) {
         if (!kt) continue;
         if (kt.startsWith("...")) {

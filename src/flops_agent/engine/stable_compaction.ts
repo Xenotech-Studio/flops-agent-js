@@ -70,18 +70,53 @@ function _formatPythonFloat(value: number): string {
   return s.includes(".") || s.includes("e") || s.includes("E") ? s : `${s}.0`;
 }
 
+function _formatPythonNumber(value: number, forceFloat: boolean): string {
+  if (forceFloat) {
+    return _formatPythonFloat(value);
+  }
+  if (!Number.isFinite(value)) {
+    return Number.isNaN(value) ? "NaN" : value > 0 ? "Infinity" : "-Infinity";
+  }
+  if (Object.is(value, -0)) {
+    return "-0.0";
+  }
+  // Exact integers stay integers (e.g. {"safety_margin": 2} -> 2); non-integer floats match Python repr/json.dumps (e.g. 1e-5 -> 1e-05)
+  if (Number.isInteger(value) && Math.abs(value) < 1e21) {
+    return String(value);
+  }
+  return _formatPythonFloat(value);
+}
+
+function _isParametersObject(obj: Record<string | symbol, unknown>): boolean {
+  if (obj[_PARAMETERS_BRAND] === true) {
+    return true;
+  }
+  const keys = Object.keys(obj);
+  if (keys.length !== 3) {
+    return false;
+  }
+  if (obj["renderer"] !== STRATEGY_VERSION) {
+    return false;
+  }
+  const proj = obj["projection"];
+  const comp = obj["compaction"];
+  return (
+    proj !== null &&
+    typeof proj === "object" &&
+    !Array.isArray(proj) &&
+    comp !== null &&
+    typeof comp === "object" &&
+    !Array.isArray(comp)
+  );
+}
+
 function _canonicalJson(value: unknown, key?: string, inParameters: boolean = false): string {
   if (value === null || value === undefined) {
     return "null";
   }
   if (typeof value === "number") {
-    if (inParameters && key && _PYTHON_FLOAT_PARAMETER_KEYS.has(key)) {
-      return _formatPythonFloat(value);
-    }
-    if (!Number.isFinite(value)) {
-      return Number.isNaN(value) ? "NaN" : value > 0 ? "Infinity" : "-Infinity";
-    }
-    return JSON.stringify(value);
+    const forceFloat = Boolean(inParameters && key && _PYTHON_FLOAT_PARAMETER_KEYS.has(key));
+    return _formatPythonNumber(value, forceFloat);
   }
   if (typeof value === "boolean" || typeof value === "string") {
     return JSON.stringify(value);
@@ -91,7 +126,7 @@ function _canonicalJson(value: unknown, key?: string, inParameters: boolean = fa
   }
   if (typeof value === "object") {
     const obj = value as Record<string | symbol, unknown>;
-    const nextInParams = inParameters || obj[_PARAMETERS_BRAND] === true;
+    const nextInParams = inParameters || _isParametersObject(obj);
     const keys = Object.keys(obj).sort();
     return (
       "{" +
@@ -1045,7 +1080,7 @@ function _reinject_item_direct(
   return [index, item[0]![1], item[0]![2]];
 }
 
-export function project(
+function _project_internal(
   config: ProjectionConfig,
   messages: ReadonlyArray<MessageDict>,
   active: CompactionRecord | null,
@@ -1055,15 +1090,13 @@ export function project(
     fixed_overhead_tokens?: number;
     check_history?: boolean;
     prefix_messages?: PrefixSource;
-    prepare_message?: PrepareMessage | null;
+    lazy?: _LazyHistory | null;
     prefix_verified?: boolean;
   },
 ): StableProjection {
   const start = Math.trunc(Number(state["tail_start"]));
   const field = identity_field_of(state);
-  const lazy = options.prepare_message
-    ? new _LazyHistory(messages, start, options.prepare_message)
-    : null;
+  const lazy = options.lazy ?? null;
   const prepared = lazy ? lazy.view : messages;
   const doCheck = options.check_history ?? true;
   if (doCheck) {
@@ -1140,6 +1173,30 @@ export function project(
   });
 }
 
+export function project(
+  config: ProjectionConfig,
+  messages: ReadonlyArray<MessageDict>,
+  active: CompactionRecord | null,
+  state: Record<string, unknown>,
+  options: {
+    format_metadata: FormatMetadata;
+    fixed_overhead_tokens?: number;
+    check_history?: boolean;
+    prefix_messages?: PrefixSource;
+    prepare_message?: PrepareMessage | null;
+    prefix_verified?: boolean;
+  },
+): StableProjection {
+  const start = Math.trunc(Number(state["tail_start"]));
+  const lazy = options.prepare_message
+    ? new _LazyHistory(messages, start, options.prepare_message)
+    : null;
+  return _project_internal(config, messages, active, state, {
+    ...options,
+    lazy,
+  });
+}
+
 export function projection_budget(projection: ContextProjection): Record<string, number> {
   return {
     total_tokens: projection.total_tokens,
@@ -1179,7 +1236,7 @@ export class BoundaryChoice {
   }
 }
 
-export function choose_recent_boundary(
+function _choose_recent_boundary_internal(
   config: ProjectionConfig,
   policy: CompactionPolicy,
   messages: ReadonlyArray<MessageDict>,
@@ -1189,12 +1246,13 @@ export function choose_recent_boundary(
     fixed_overhead_tokens: number;
     format_metadata: FormatMetadata;
     fold_to_start?: boolean;
-    prepare_message?: PrepareMessage | null;
+    lazy?: _LazyHistory | null;
   },
 ): BoundaryChoice {
-  const lazy = options.prepare_message
-    ? new _LazyHistory(messages, previous_end, options.prepare_message)
-    : null;
+  const lazy = options.lazy ?? null;
+  if (lazy !== null && previous_end < lazy.ready_from) {
+    throw new ProjectionFailure("projection_window_not_prepared");
+  }
   const msgs = lazy ? lazy.view : messages;
   const count = msgs.length;
   const recent = Math.max(0, Math.trunc(policy.reserved_tail_messages));
@@ -1285,6 +1343,28 @@ export function choose_recent_boundary(
   return new BoundaryChoice(chosen, start, chosen_tokens, start_tokens, reserve, "all_older_history_fits");
 }
 
+export function choose_recent_boundary(
+  config: ProjectionConfig,
+  policy: CompactionPolicy,
+  messages: ReadonlyArray<MessageDict>,
+  previous_end: number,
+  options: {
+    target_tokens: number;
+    fixed_overhead_tokens: number;
+    format_metadata: FormatMetadata;
+    fold_to_start?: boolean;
+    prepare_message?: PrepareMessage | null;
+  },
+): BoundaryChoice {
+  const lazy = options.prepare_message
+    ? new _LazyHistory(messages, previous_end, options.prepare_message)
+    : null;
+  return _choose_recent_boundary_internal(config, policy, messages, previous_end, {
+    ...options,
+    lazy,
+  });
+}
+
 export function plan(
   config: ProjectionConfig,
   policy: CompactionPolicy,
@@ -1303,11 +1383,18 @@ export function plan(
   },
 ): Record<string, unknown> | null {
   const previous_end = active ? active.covers_exclusive_end : 0;
-  const current = project(config, messages, active, state, {
+  const lazy = options.prepare_message
+    ? new _LazyHistory(
+        messages,
+        Math.min(previous_end, Math.trunc(Number(state["tail_start"]))),
+        options.prepare_message,
+      )
+    : null;
+  const current = _project_internal(config, messages, active, state, {
     format_metadata: options.format_metadata,
     fixed_overhead_tokens: options.fixed_overhead_tokens,
     check_history: true,
-    prepare_message: options.prepare_message,
+    lazy,
     prefix_verified: options.prefix_verified,
   });
   const trigger = policy.thresholds(options.window_usable)[0];
@@ -1325,12 +1412,12 @@ export function plan(
   if (!policy.enabled || (!options.force && current.total_tokens <= trigger)) {
     return null;
   }
-  const choice = choose_recent_boundary(config, policy, messages, previous_end, {
+  const choice = _choose_recent_boundary_internal(config, policy, messages, previous_end, {
     target_tokens: target,
     fixed_overhead_tokens: options.fixed_overhead_tokens,
     format_metadata: options.format_metadata,
     fold_to_start: Boolean(options.force && current.total_tokens <= trigger),
-    prepare_message: options.prepare_message,
+    lazy,
   });
   const recent_without_summary = choice.start_tokens - choice.reserve_tokens;
   if (options.budget) {

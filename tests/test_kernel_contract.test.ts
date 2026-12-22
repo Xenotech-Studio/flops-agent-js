@@ -38,6 +38,9 @@ describe("kernel contract parity", () => {
       "DispatchLedger",
       "RealtimeInputEvent",
       "RealtimeOutputEvent",
+      "RealtimeWebSocket",
+      "RealtimeTransportFactory",
+      "RealtimeHistoryItem",
     ]);
     const missing: string[] = [];
     for (const name of fa.__all__) {

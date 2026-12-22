@@ -61,16 +61,25 @@ export class ToolContext {
   }
 
   record_dispatch(fields: Record<string, unknown>): void {
-    const rt = this.runtime as { run_store?: { record_dispatch?: (rid: string, tcid: string, rec: Record<string, unknown>) => void } } | null;
+    const rt = this.runtime as {
+      run_store?: { record_dispatch?: (rid: string, tcid: string, rec: Record<string, unknown>) => unknown };
+    } | null;
     const store = rt ? rt.run_store : null;
     const recorder = store && typeof store.record_dispatch === "function" ? store.record_dispatch.bind(store) : null;
     if (!recorder || !this.run_id || !this.tool_call_id) {
       return;
     }
+    const rid = this.run_id;
+    const tcid = this.tool_call_id;
     try {
-      recorder(this.run_id, this.tool_call_id, { ...fields });
+      const res = recorder(rid, tcid, { ...fields });
+      if (res && (typeof res === "object" || typeof res === "function") && typeof (res as PromiseLike<unknown>).then === "function") {
+        Promise.resolve(res).catch((err) => {
+          console.warn(`record_dispatch failed run=${rid} call=${tcid}`, err);
+        });
+      }
     } catch (err) {
-      console.warn(`record_dispatch failed run=${this.run_id} call=${this.tool_call_id}`, err);
+      console.warn(`record_dispatch failed run=${rid} call=${tcid}`, err);
     }
   }
 }
@@ -100,21 +109,33 @@ const _CTX_ARG_NAMES = new Set<string>(["ctx", "context", "_ctx", "_context"]);
 export function kwargs_adapter(fn: AnyCallable): UnifiedToolHandler {
   const sig = parse_callable_signature(fn);
   const declaredNames = new Set(sig.params.map((p) => p.name));
-  const acceptsStreamSink = declaredNames.has("stream_sink");
-  const isObjectBagHandler =
+  const acceptsStreamSink = declaredNames.has("stream_sink") || sig.has_object_rest;
+  const alwaysObjectBag =
     sig.kind === "empty" ||
     sig.kind === "destructured" ||
-    (sig.kind === "positional" &&
-      sig.params.length === 1 &&
-      (_OBJECT_ARG_NAMES.has(sig.params[0]!.name) || sig.params[0]!.is_rest)) ||
-    (sig.kind === "positional" &&
-      sig.params.length === 2 &&
-      (_OBJECT_ARG_NAMES.has(sig.params[0]!.name) || _CTX_ARG_NAMES.has(sig.params[1]!.name)));
+    (sig.kind === "positional" && sig.params.length === 1 && sig.params[0]!.is_rest);
 
   return async (arguments_: Record<string, unknown>, ctx: ToolContext): Promise<unknown> => {
     let result: unknown;
     if (arguments_ !== null && typeof arguments_ === "object" && !Array.isArray(arguments_)) {
-      if (isObjectBagHandler) {
+      // Only treat positional `(args)` / `(args, ctx)` as an object bag when the caller's
+      // arguments dict does NOT directly name that parameter (so `function echoInput(input)`
+      // receives `arguments_.input` = "hello" while `function echo_keys(args)` called with
+      // `{ x: 1 }` receives the object bag `{ x: 1 }`!).
+      const firstParam = sig.params[0];
+      const secondParam = sig.params[1];
+      const firstDirectlyNamed =
+        firstParam !== undefined &&
+        !firstParam.is_rest &&
+        Object.prototype.hasOwnProperty.call(arguments_, firstParam.name);
+      const positionalObjectBag =
+        !firstDirectlyNamed &&
+        sig.kind === "positional" &&
+        ((sig.params.length === 1 && _OBJECT_ARG_NAMES.has(firstParam!.name)) ||
+          (sig.params.length === 2 &&
+            (_OBJECT_ARG_NAMES.has(firstParam!.name) || _CTX_ARG_NAMES.has(secondParam!.name))));
+
+      if (alwaysObjectBag || positionalObjectBag) {
         const kwargs: Record<string, unknown> = { ...arguments_ };
         if (ctx.stream_sink !== null && acceptsStreamSink) {
           kwargs["stream_sink"] = ctx.stream_sink;

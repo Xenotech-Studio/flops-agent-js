@@ -3,6 +3,10 @@
  *
  * Mirror of Python `flops_agent/realtime/client.py`.
  */
+import crypto from "node:crypto";
+import http from "node:http";
+import https from "node:https";
+import type net from "node:net";
 import { AsyncQueue, CancelledError } from "../engine/_async.js";
 import { result_to_content } from "../tools/schema.js";
 import {
@@ -93,85 +97,301 @@ export interface RealtimeTransportFactory {
   ): Promise<RealtimeWebSocket>;
 }
 
-interface _GlobalWsLike {
-  readonly readyState: number;
-  send(data: string): void;
-  close(code?: number, reason?: string): void;
-  addEventListener(type: string, listener: (event: any) => void, options?: { once?: boolean }): void;
+const _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function _encodeClientFrame(opcode: number, payload: Buffer): Buffer {
+  const mask = crypto.randomBytes(4);
+  const len = payload.length;
+  let headerLen = 2 + 4;
+  if (len >= 126 && len <= 0xffff) {
+    headerLen += 2;
+  } else if (len > 0xffff) {
+    headerLen += 8;
+  }
+  const frame = Buffer.allocUnsafe(headerLen + len);
+  frame[0] = 0x80 | (opcode & 0x0f);
+  let offset = 2;
+  if (len < 126) {
+    frame[1] = 0x80 | len;
+  } else if (len <= 0xffff) {
+    frame[1] = 0x80 | 126;
+    frame.writeUInt16BE(len, 2);
+    offset = 4;
+  } else {
+    frame[1] = 0x80 | 127;
+    frame.writeBigUInt64BE(BigInt(len), 2);
+    offset = 10;
+  }
+  mask.copy(frame, offset);
+  offset += 4;
+  for (let i = 0; i < len; i++) {
+    frame[offset + i] = payload[i]! ^ mask[i & 3]!;
+  }
+  return frame;
 }
 
-class _NodeWebSocketAdapter implements RealtimeWebSocket {
-  private _ws: _GlobalWsLike;
+class _Rfc6455WebSocket implements RealtimeWebSocket {
+  private _socket: net.Socket;
+  private _maxSize: number | null;
   private _frames = new AsyncQueue<string | null | Error>();
+  private _buf: Buffer = Buffer.alloc(0);
+  private _fragOpcode: number | null = null;
+  private _fragChunks: Buffer[] = [];
+  private _fragBytes = 0;
+  private _readyState: 1 | 2 | 3 = 1; // 1=OPEN, 2=CLOSING, 3=CLOSED
   private _closeCode: number | null = null;
   private _closeReason = "";
-  private _closed = false;
+  private _localCleanClose = false;
+  private _eofDelivered = false;
+  private _terminalQueued = false;
 
-  constructor(ws: _GlobalWsLike) {
-    this._ws = ws;
-    ws.addEventListener("message", (ev: { data?: unknown }) => {
-      if (this._closed) return;
-      const data = ev.data;
-      if (typeof data === "string") {
-        this._frames.put_nowait(data);
-      } else if (data instanceof ArrayBuffer) {
-        this._frames.put_nowait(new TextDecoder("utf-8").decode(new Uint8Array(data)));
-      } else if (ArrayBuffer.isView(data)) {
-        this._frames.put_nowait(
-          new TextDecoder("utf-8").decode(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)),
-        );
+  constructor(socket: net.Socket, head: Buffer, maxSize: number | null) {
+    this._socket = socket;
+    this._maxSize = maxSize;
+
+    socket.on("data", (chunk: Buffer) => {
+      if (this._terminalQueued) return;
+      this._buf = this._buf.length === 0 ? chunk : Buffer.concat([this._buf, chunk]);
+      this._drainFrames();
+    });
+
+    socket.on("error", (err: Error) => {
+      this._finishAbnormal(err, this._closeCode ?? 1006, err.message || "WebSocket socket error");
+    });
+
+    socket.on("close", () => {
+      this._readyState = 3;
+      if (this._terminalQueued) return;
+      if (this._localCleanClose) {
+        this._queueTerminal(null);
       } else {
-        this._frames.put_nowait(String(data ?? ""));
+        const code = this._closeCode ?? 1006;
+        const reason = this._closeReason || "WebSocket connection closed abnormally";
+        if (code === 1000 || code === 1001) {
+          this._queueTerminal(null);
+        } else {
+          this._finishAbnormal(new Error(reason), code, reason);
+        }
       }
     });
-    ws.addEventListener("close", (ev: { code?: number; reason?: string }) => {
-      if (this._closed) return;
-      this._closed = true;
-      this._closeCode = typeof ev.code === "number" ? ev.code : 1000;
-      this._closeReason = typeof ev.reason === "string" ? ev.reason : "";
-      if (this._closeCode === 1000 || this._closeCode === 1001) {
-        this._frames.put_nowait(null);
-      } else {
-        const err = new Error(this._closeReason || `WebSocket closed (${this._closeCode})`);
-        (err as unknown as Record<string, unknown>)["code"] = this._closeCode;
-        (err as unknown as Record<string, unknown>)["reason"] = this._closeReason;
-        this._frames.put_nowait(err);
+
+    if (head.length > 0) {
+      this._buf = Buffer.from(head);
+      this._drainFrames();
+    }
+  }
+
+  private _queueTerminal(item: null | Error): void {
+    if (this._terminalQueued) return;
+    this._terminalQueued = true;
+    this._readyState = 3;
+    this._frames.put_nowait(item);
+  }
+
+  private _finishAbnormal(err: Error, code: number, reason: string): void {
+    if (this._localCleanClose && (this._closeCode === 1000 || this._closeCode === 1001)) {
+      this._queueTerminal(null);
+      return;
+    }
+    this._closeCode = code;
+    this._closeReason = reason;
+    const tagged = err instanceof Error ? err : new Error(String(err));
+    (tagged as unknown as Record<string, unknown>)["code"] = code;
+    (tagged as unknown as Record<string, unknown>)["reason"] = reason;
+    this._queueTerminal(tagged);
+  }
+
+  private _sendRawFrame(opcode: number, payload: Buffer): void {
+    if (this._socket.destroyed) return;
+    try {
+      this._socket.write(_encodeClientFrame(opcode, payload));
+    } catch {
+      // ignore write on broken socket
+    }
+  }
+
+  private _drainFrames(): void {
+    while (this._buf.length >= 2 && !this._terminalQueued) {
+      const b0 = this._buf[0]!;
+      const b1 = this._buf[1]!;
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let payloadLen = b1 & 0x7f;
+      let offset = 2;
+
+      if (payloadLen === 126) {
+        if (this._buf.length < 4) return;
+        payloadLen = this._buf.readUInt16BE(2);
+        offset = 4;
+      } else if (payloadLen === 127) {
+        if (this._buf.length < 10) return;
+        const bigLen = this._buf.readBigUInt64BE(2);
+        if (bigLen > BigInt(Number.MAX_SAFE_INTEGER)) {
+          this._failMaxSize("WebSocket frame length overflow");
+          return;
+        }
+        payloadLen = Number(bigLen);
+        offset = 10;
       }
-    });
-    ws.addEventListener("error", (ev: { message?: string; error?: unknown }) => {
-      if (this._closed) return;
-      const err =
-        ev.error instanceof Error
-          ? ev.error
-          : new Error(typeof ev.message === "string" && ev.message ? ev.message : "WebSocket error");
-      this._frames.put_nowait(err);
-    });
+
+      if (this._maxSize !== null && payloadLen > this._maxSize) {
+        this._failMaxSize(`WebSocket frame size ${payloadLen} exceeds max_size ${this._maxSize}`);
+        return;
+      }
+
+      const maskLen = masked ? 4 : 0;
+      if (this._buf.length < offset + maskLen + payloadLen) {
+        return;
+      }
+
+      let payload = this._buf.subarray(offset + maskLen, offset + maskLen + payloadLen);
+      if (masked) {
+        const maskKey = this._buf.subarray(offset, offset + 4);
+        const unmasked = Buffer.allocUnsafe(payloadLen);
+        for (let i = 0; i < payloadLen; i++) {
+          unmasked[i] = payload[i]! ^ maskKey[i & 3]!;
+        }
+        payload = unmasked;
+      } else {
+        payload = Buffer.from(payload);
+      }
+      this._buf = this._buf.subarray(offset + maskLen + payloadLen);
+
+      if (opcode === 0x8) {
+        // Close frame
+        let code = 1005;
+        let reason = "";
+        if (payload.length >= 2) {
+          code = payload.readUInt16BE(0);
+          reason = payload.subarray(2).toString("utf8");
+        }
+        if (this._readyState === 1) {
+          this._readyState = 2;
+          const echo = Buffer.allocUnsafe(2);
+          echo.writeUInt16BE(code === 1005 ? 1000 : code, 0);
+          this._sendRawFrame(0x8, echo);
+        }
+        this._closeCode = code === 1005 ? 1000 : code;
+        this._closeReason = reason;
+        this._socket.end();
+        if (this._closeCode === 1000 || this._closeCode === 1001) {
+          this._queueTerminal(null);
+        } else {
+          this._finishAbnormal(
+            new Error(reason || `WebSocket closed (${this._closeCode})`),
+            this._closeCode,
+            reason,
+          );
+        }
+        return;
+      }
+
+      if (opcode === 0x9) {
+        // Ping -> reply Pong
+        this._sendRawFrame(0xa, payload);
+        continue;
+      }
+
+      if (opcode === 0xa) {
+        // Pong
+        continue;
+      }
+
+      if (opcode === 0x1 || opcode === 0x2) {
+        if (fin) {
+          this._frames.put_nowait(payload.toString("utf8"));
+        } else {
+          this._fragOpcode = opcode;
+          this._fragChunks = [payload];
+          this._fragBytes = payload.length;
+        }
+        continue;
+      }
+
+      if (opcode === 0x0) {
+        if (this._fragOpcode === null) {
+          this._finishAbnormal(new Error("Unexpected continuation frame"), 1002, "protocol error");
+          return;
+        }
+        this._fragBytes += payload.length;
+        if (this._maxSize !== null && this._fragBytes > this._maxSize) {
+          this._failMaxSize(
+            `WebSocket message size ${this._fragBytes} exceeds max_size ${this._maxSize}`,
+          );
+          return;
+        }
+        this._fragChunks.push(payload);
+        if (fin) {
+          const full = Buffer.concat(this._fragChunks);
+          this._fragOpcode = null;
+          this._fragChunks = [];
+          this._fragBytes = 0;
+          this._frames.put_nowait(full.toString("utf8"));
+        }
+      }
+    }
+  }
+
+  private _failMaxSize(msg: string): void {
+    const closePayload = Buffer.allocUnsafe(2);
+    closePayload.writeUInt16BE(1009, 0);
+    this._sendRawFrame(0x8, closePayload);
+    this._socket.destroy();
+    this._finishAbnormal(new Error(msg), 1009, "message too big");
   }
 
   async send_text(data: string): Promise<void> {
-    this._ws.send(data);
+    if (this._readyState !== 1 || this._socket.destroyed) {
+      throw new RealtimeSessionClosedError("WebSocket is not open");
+    }
+    const payload = Buffer.from(data, "utf8");
+    const frame = _encodeClientFrame(0x1, payload);
+    await new Promise<void>((resolve, reject) => {
+      this._socket.write(frame, (err?: Error | null) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
   }
 
   async recv_text(): Promise<string | null> {
+    if (this._eofDelivered) {
+      return null;
+    }
     const item = await this._frames.get();
     if (item instanceof Error) {
+      this._eofDelivered = true;
       throw item;
+    }
+    if (item === null) {
+      this._eofDelivered = true;
     }
     return item;
   }
 
   async close(code: number = 1000, reason: string = ""): Promise<void> {
-    if (!this._closed) {
+    if (this._readyState === 3) {
+      return;
+    }
+    if (code === 1000 || code === 1001) {
+      this._localCleanClose = true;
+    }
+    if (this._closeCode === null) {
       this._closeCode = code;
       this._closeReason = reason;
-      this._closed = true;
-      try {
-        this._ws.close(code, reason);
-      } catch {
-        // ignore close error on already-closing socket
-      }
-      this._frames.put_nowait(null);
     }
+    if (this._readyState === 1) {
+      this._readyState = 2;
+      const reasonBuf = Buffer.from(reason, "utf8").subarray(0, 123);
+      const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
+      payload.writeUInt16BE(code, 0);
+      reasonBuf.copy(payload, 2);
+      this._sendRawFrame(0x8, payload);
+      this._socket.end();
+    }
+    this._readyState = 3;
+    this._queueTerminal(null);
   }
 
   get close_code(): number | null {
@@ -198,54 +418,91 @@ export class WebSocketsTransportFactory implements RealtimeTransportFactory {
       timeout?: number;
     },
   ): Promise<RealtimeWebSocket> {
-    const WsCtor = (globalThis as unknown as { WebSocket?: new (...args: unknown[]) => _GlobalWsLike })
-      .WebSocket;
-    if (typeof WsCtor !== "function") {
-      throw new RealtimeError(
-        "WebSocketsTransportFactory requires Node.js >= 21 global WebSocket or a custom RealtimeTransportFactory",
-      );
+    const parsed = new URL(url);
+    const isSecure = parsed.protocol === "wss:" || parsed.protocol === "https:";
+    if (!isSecure && parsed.protocol !== "ws:" && parsed.protocol !== "http:") {
+      throw new RealtimeError(`Unsupported WebSocket URL scheme: ${parsed.protocol}`);
     }
     const timeoutMs = Math.max(100, Math.round((options.timeout ?? 30.0) * 1000));
-    const initOpts: Record<string, unknown> = {};
-    if (options.headers && Object.keys(options.headers).length > 0) {
-      initOpts["headers"] = { ...options.headers };
-    }
+    const wsKey = crypto.randomBytes(16).toString("base64");
+    const expectedAccept = crypto
+      .createHash("sha1")
+      .update(wsKey + _WS_GUID)
+      .digest("base64");
+
+    const reqHeaders: Record<string, string> = {
+      Connection: "Upgrade",
+      Upgrade: "websocket",
+      "Sec-WebSocket-Key": wsKey,
+      "Sec-WebSocket-Version": "13",
+    };
     if (options.subprotocols && options.subprotocols.length > 0) {
-      initOpts["protocols"] = [...options.subprotocols];
+      reqHeaders["Sec-WebSocket-Protocol"] = options.subprotocols.join(", ");
     }
-    const ws = Object.keys(initOpts).length > 0 ? new WsCtor(url, initOpts) : new WsCtor(url);
-    await new Promise<void>((resolve, reject) => {
+    if (options.headers) {
+      for (const [k, v] of Object.entries(options.headers)) {
+        reqHeaders[k] = v;
+      }
+    }
+
+    const reqOpts: http.RequestOptions = {
+      protocol: isSecure ? "https:" : "http:",
+      hostname: parsed.hostname,
+      port: parsed.port ? Number(parsed.port) : isSecure ? 443 : 80,
+      path: `${parsed.pathname}${parsed.search}`,
+      method: "GET",
+      headers: reqHeaders,
+    };
+
+    const transport = isSecure ? https : http;
+    return await new Promise<RealtimeWebSocket>((resolve, reject) => {
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn();
+      };
+
+      const req = transport.request(reqOpts);
       const timer = setTimeout(() => {
-        try {
-          ws.close(1000, "connect_timeout");
-        } catch {
-          // ignore
-        }
-        reject(new RealtimeError(`WebSocket connect timed out after ${timeoutMs}ms`));
+        done(() => {
+          req.destroy();
+          reject(new RealtimeError(`WebSocket connect timed out after ${timeoutMs}ms`));
+        });
       }, timeoutMs);
       timer.unref?.();
-      ws.addEventListener(
-        "open",
-        () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        { once: true },
-      );
-      ws.addEventListener(
-        "error",
-        (ev: { message?: string; error?: unknown }) => {
-          clearTimeout(timer);
-          reject(
-            ev.error instanceof Error
-              ? ev.error
-              : new RealtimeError(ev.message || "WebSocket connection failed"),
-          );
-        },
-        { once: true },
-      );
+
+      req.on("upgrade", (res, socket, head) => {
+        const accept = res.headers["sec-websocket-accept"];
+        if (accept !== expectedAccept) {
+          done(() => {
+            socket.destroy();
+            reject(new RealtimeError("Invalid Sec-WebSocket-Accept header during handshake"));
+          });
+          return;
+        }
+        done(() => {
+          resolve(new _Rfc6455WebSocket(socket, head, this.max_size));
+        });
+      });
+
+      req.on("response", (res) => {
+        const status = res.statusCode ?? 0;
+        res.resume();
+        done(() => {
+          const err = new RealtimeError(`WebSocket upgrade rejected with HTTP ${status}`);
+          (err as unknown as Record<string, unknown>)["status_code"] = status;
+          reject(err);
+        });
+      });
+
+      req.on("error", (err) => {
+        done(() => reject(err));
+      });
+
+      req.end();
     });
-    return new _NodeWebSocketAdapter(ws);
   }
 }
 

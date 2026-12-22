@@ -148,7 +148,7 @@ export class OpenAIDialectDecoder {
       return [
         new RealtimeSessionStarted({
           provider: this._provider,
-          model: as_str(sess["model"]) ?? this._model,
+          model: as_str(sess["model"]) || this._model,
           session_id: as_str(sess["id"]),
           capabilities: this._capabilities,
           raw_session: Object.keys(sess).length > 0 ? (sess as JSONMapping) : null,
@@ -219,7 +219,7 @@ export class OpenAIDialectDecoder {
       return [
         new UserTranscriptFailed({
           item_id: as_str(obj["item_id"]),
-          error_message: as_str(err["message"]) ?? "transcription_failed",
+          error_message: as_str(err["message"]) || "transcription_failed",
           error_code: as_str(err["code"]),
         }),
       ];
@@ -227,7 +227,7 @@ export class OpenAIDialectDecoder {
 
     if (ev_type === "response.created") {
       const resp = as_dict(obj["response"]);
-      const resp_id = as_str(resp["id"]) ?? as_str(obj["response_id"]) ?? "";
+      const resp_id = as_str(resp["id"]) || as_str(obj["response_id"]) || "";
       return [new ResponseStarted({ response_id: resp_id })];
     }
 
@@ -348,7 +348,7 @@ export class OpenAIDialectDecoder {
         new RealtimeToolCallDelta({
           call_id,
           args_delta: delta,
-          name: as_str(obj["name"]) ?? this._call_names.get(call_id) ?? null,
+          name: as_str(obj["name"]) || this._call_names.get(call_id) || null,
           response_id: as_str(obj["response_id"]),
           item_id: as_str(obj["item_id"]),
         }),
@@ -360,7 +360,7 @@ export class OpenAIDialectDecoder {
       if (!call_id || seeded_call_ids.has(call_id) || this._emitted_call_ids.has(call_id)) {
         return [];
       }
-      const name = as_str(obj["name"]) ?? this._call_names.get(call_id) ?? "";
+      const name = as_str(obj["name"]) || this._call_names.get(call_id) || "";
       const raw_args = as_str(obj["arguments"]);
       const args =
         raw_args !== null ? raw_args : (this._call_arg_buffers.get(call_id) ?? []).join("");
@@ -391,7 +391,7 @@ export class OpenAIDialectDecoder {
           return [new ProviderRawOutput({ event_type: ev_type, payload: raw_mapping })];
         }
         if (call_id && !seeded_call_ids.has(call_id) && !this._emitted_call_ids.has(call_id)) {
-          const name = as_str(item["name"]) ?? this._call_names.get(call_id) ?? "";
+          const name = as_str(item["name"]) || this._call_names.get(call_id) || "";
           if (!name) {
             return [new ProviderRawOutput({ event_type: ev_type, payload: raw_mapping })];
           }
