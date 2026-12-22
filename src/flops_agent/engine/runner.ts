@@ -310,7 +310,7 @@ export class Runner {
         this.in_dispatch = false;
       } else {
         await this.before_dispatch();
-        this.record_dispatches();
+        await Promise.resolve(this.record_dispatches());
       }
     }
 
@@ -471,7 +471,31 @@ export class Runner {
         writable: true,
       });
     }
-    const stream = await this.runtime.llm.acompletion(reqWithSignal);
+    const acompletionPromise = Promise.resolve().then(() => this.runtime.llm!.acompletion(reqWithSignal));
+    acompletionPromise.catch(() => {});
+    let stream: AsyncIterable<StreamChunk>;
+    if (signal) {
+      let onOpenAbort: (() => void) | null = null;
+      try {
+        stream = await Promise.race([
+          acompletionPromise,
+          new Promise<never>((_, reject) => {
+            if (signal.aborted) {
+              reject(new CancelledError());
+            } else {
+              onOpenAbort = () => reject(new CancelledError());
+              signal.addEventListener("abort", onOpenAbort, { once: true });
+            }
+          }),
+        ]);
+      } finally {
+        if (onOpenAbort) {
+          signal.removeEventListener("abort", onOpenAbort);
+        }
+      }
+    } else {
+      stream = await acompletionPromise;
+    }
     const iterator = stream[Symbol.asyncIterator]();
     try {
       if (this._attempt_abandoned) {
@@ -778,6 +802,9 @@ export class Runner {
         queue.put_nowait(end);
       }
     })();
+    // Prevent Node unhandledRejection if cancellation unwinds queue.get()
+    // before runPromise settles and the tool rejects asynchronously.
+    runPromise.catch(() => {});
 
     while (true) {
       const delta = await queue.get({ signal: this._drive_signal ?? undefined });
@@ -866,14 +893,14 @@ export class Runner {
         return StepPlan.finish("no_pending_interaction");
       }
     }
-    const resumed = this.resume_dispatch_plan();
+    const resumed = await Promise.resolve(this.resume_dispatch_plan());
     if (resumed !== null) {
       return resumed;
     }
     return StepPlan.call_llm();
   }
 
-  resume_dispatch_plan(messages?: ReadonlyArray<MessageDict> | null): StepPlan | null {
+  resume_dispatch_plan(messages?: ReadonlyArray<MessageDict> | null): StepPlan | null | Promise<StepPlan | null> {
     if (this.step !== 0) {
       return null;
     }
@@ -890,31 +917,43 @@ export class Runner {
     if (!Array.isArray(raw_calls) || raw_calls.length === 0) {
       return null;
     }
-    let records: Record<string, Record<string, unknown>>;
+    const finalize = (rawRecords: Record<string, Record<string, unknown>> | null | undefined): StepPlan | null => {
+      const records = { ...(rawRecords || {}) };
+      if (Object.keys(records).length === 0) {
+        return null;
+      }
+      const calls: ToolCall[] = [];
+      for (const tc of raw_calls) {
+        if (tc && typeof tc === "object" && !Array.isArray(tc)) {
+          calls.push(tool_call_from_dict(tc as Record<string, unknown>));
+        }
+      }
+      if (calls.length === 0) {
+        return null;
+      }
+      this.resuming = {};
+      for (const c of calls) {
+        const id = String(c.id ?? "");
+        this.resuming[id] = { ...(records[id] ?? {}) };
+      }
+      return StepPlan.dispatch(calls);
+    };
     try {
-      records = { ...(store.pending_dispatches(this.run.id) || {}) };
+      const pending = store.pending_dispatches(this.run.id);
+      if (pending && typeof (pending as PromiseLike<unknown>).then === "function") {
+        return Promise.resolve(pending).then(
+          (res) => finalize(res as Record<string, Record<string, unknown>>),
+          (err) => {
+            console.warn(`pending_dispatches failed run=${this.run.id} (no resume)`, err);
+            return null;
+          },
+        );
+      }
+      return finalize(pending as Record<string, Record<string, unknown>>);
     } catch (err) {
       console.warn(`pending_dispatches failed run=${this.run.id} (no resume)`, err);
       return null;
     }
-    if (Object.keys(records).length === 0) {
-      return null;
-    }
-    const calls: ToolCall[] = [];
-    for (const tc of raw_calls) {
-      if (tc && typeof tc === "object" && !Array.isArray(tc)) {
-        calls.push(tool_call_from_dict(tc as Record<string, unknown>));
-      }
-    }
-    if (calls.length === 0) {
-      return null;
-    }
-    this.resuming = {};
-    for (const c of calls) {
-      const id = String(c.id ?? "");
-      this.resuming[id] = { ...(records[id] ?? {}) };
-    }
-    return StepPlan.dispatch(calls);
   }
 
   async before_dispatch(): Promise<void> {
@@ -924,7 +963,7 @@ export class Runner {
     await this.persist();
   }
 
-  record_dispatches(): void {
+  record_dispatches(): void | Promise<void> {
     if (Object.keys(this.resuming).length > 0 || this.tool_calls.length === 0) {
       return;
     }
@@ -933,20 +972,31 @@ export class Runner {
       return;
     }
     const now = Date.now() / 1000;
+    const pending: Array<Promise<unknown>> = [];
     for (const call of this.tool_calls) {
       const tcid = String(call.id ?? "");
       if (!tcid) {
         continue;
       }
       try {
-        store.record_dispatch(this.run.id, tcid, { tool_name: call.function.name, dispatched_at: now });
+        const res = store.record_dispatch(this.run.id, tcid, { tool_name: call.function.name, dispatched_at: now });
+        if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+          pending.push(
+            Promise.resolve(res).catch((err) => {
+              console.warn(`record_dispatch failed run=${this.run.id} call=${tcid}`, err);
+            }),
+          );
+        }
       } catch (err) {
         console.warn(`record_dispatch failed run=${this.run.id} call=${tcid}`, err);
       }
     }
+    if (pending.length > 0) {
+      return Promise.all(pending).then(() => undefined);
+    }
   }
 
-  settle_dispatches(): void {
+  settle_dispatches(): void | Promise<void> {
     const had_calls = this.tool_calls.length > 0;
     this.resuming = {};
     if (!had_calls) {
@@ -957,7 +1007,12 @@ export class Runner {
       return;
     }
     try {
-      store.clear_dispatches(this.run.id);
+      const res = store.clear_dispatches(this.run.id);
+      if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+        return Promise.resolve(res).catch((err) => {
+          console.warn(`clear_dispatches failed run=${this.run.id}`, err);
+        });
+      }
     } catch (err) {
       console.warn(`clear_dispatches failed run=${this.run.id}`, err);
     }
@@ -1097,7 +1152,7 @@ export class Runner {
   async on_step_end(): Promise<void> {
     await this.persist();
     await this.notify_history_changed();
-    this.settle_dispatches();
+    await Promise.resolve(this.settle_dispatches());
   }
 
   async persist_message(index: number): Promise<void> {

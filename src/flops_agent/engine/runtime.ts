@@ -245,12 +245,23 @@ export class Runtime {
     let rid: string;
     let meta: RunMeta | null;
     try {
-      rid = String(store.get_latest_run_id(owner_id, session_id) || "").trim();
+      const rawRid = store.get_latest_run_id(owner_id, session_id);
+      if (rawRid && typeof (rawRid as PromiseLike<unknown>).then === "function") {
+        throw new TypeError("active_run requires a synchronous RunStore; use active_run_async instead.");
+      }
+      rid = String((rawRid as string) || "").trim();
       if (!rid) {
         return null;
       }
-      meta = store.get_meta(rid);
-    } catch {
+      const rawMeta = store.get_meta(rid);
+      if (rawMeta && typeof (rawMeta as PromiseLike<unknown>).then === "function") {
+        throw new TypeError("active_run requires a synchronous RunStore; use active_run_async instead.");
+      }
+      meta = rawMeta as RunMeta | null;
+    } catch (err) {
+      if (err instanceof TypeError) {
+        throw err;
+      }
       return null;
     }
     if (!meta) {
@@ -322,11 +333,8 @@ export class Runtime {
     if (database === null || typeof database.patch_meta !== "function") {
       return;
     }
-    try {
-      database.patch_meta(session.session_id, { ...fields }, { owner_id: session.owner_id });
-    } catch (err) {
-      console.error(`patch session meta failed session=${session.session_id}`, err);
-    }
+    const res = database.patch_meta(session.session_id, { ...fields }, { owner_id: session.owner_id });
+    _syncDbResult(res, "patch_meta");
   }
 
   async patch_session_meta(
@@ -427,13 +435,20 @@ export class Runtime {
       return true;
     }
     try {
-      const meta = store.get_meta(rid);
+      const rawMeta = store.get_meta(rid);
+      if (rawMeta && typeof (rawMeta as PromiseLike<unknown>).then === "function") {
+        throw new TypeError("sync run liveness check requires a synchronous RunStore; use async Runtime methods instead.");
+      }
+      const meta = rawMeta as RunMeta | null;
       if (!meta) {
         return true;
       }
       const st = String(meta.status || "");
       return st !== "done" && st !== "stopped" && st !== "failed";
-    } catch {
+    } catch (err) {
+      if (err instanceof TypeError) {
+        throw err;
+      }
       return true;
     }
   }
@@ -476,7 +491,10 @@ export class Runtime {
               "load_meta",
             ) ?? {};
           stored = String(meta_now[f] ?? "").trim();
-        } catch {
+        } catch (err) {
+          if (err instanceof TypeError) {
+            throw err;
+          }
           stored = String(session.meta[f] ?? "").trim();
         }
       } else {
@@ -730,7 +748,10 @@ export class Runtime {
               "load_meta",
             ) ?? {};
           stored = meta_now[f];
-        } catch {
+        } catch (err) {
+          if (err instanceof TypeError) {
+            throw err;
+          }
           stored = session.meta[f];
         }
       } else {
@@ -1029,16 +1050,22 @@ export class Runtime {
     if (this.database === null) {
       return;
     }
-    this.database.create_session(session.session_id, {
-      owner_id: session.owner_id,
-      meta: { ...(session.meta ?? {}) },
-    });
+    _syncDbResult(
+      this.database.create_session(session.session_id, {
+        owner_id: session.owner_id,
+        meta: { ...(session.meta ?? {}) },
+      }),
+      "create_session",
+    );
     sync_session(this.database, session, { keys });
     if (session.meta && Object.keys(session.meta).length > 0) {
-      this.database.patch_meta(session.session_id, { ...session.meta }, {
-        owner_id: session.owner_id,
-        keys,
-      });
+      _syncDbResult(
+        this.database.patch_meta(session.session_id, { ...session.meta }, {
+          owner_id: session.owner_id,
+          keys,
+        }),
+        "patch_meta",
+      );
     }
   }
 
@@ -1200,6 +1227,9 @@ export class Runtime {
     const intervalMs = Math.max(10, Math.round(this.stop_poll_interval * 1000));
 
     const watch = async (): Promise<void> => {
+      // Register a single waiter on run.wait() outside the polling loop so
+      // long runs never accumulate AsyncEvent._waiters entries per tick.
+      const donePromise = run.wait().then(() => "done" as const);
       while (!run.done) {
         try {
           if (await Promise.resolve(probe(run.id))) {
@@ -1211,7 +1241,7 @@ export class Runtime {
         }
         const tickAbort = new AbortController();
         const winner = await Promise.race([
-          run.wait().then(() => "done" as const),
+          donePromise,
           sleep(intervalMs, tickAbort.signal).then(
             () => "tick" as const,
             () => "done" as const,

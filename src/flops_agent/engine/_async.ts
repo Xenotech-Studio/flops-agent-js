@@ -28,15 +28,43 @@ export class TimeoutError extends Error {
 
 export class AsyncLock {
   private _locked = false;
-  private _waiters: Array<() => void> = [];
+  private _waiters: Array<{ resolve: () => void; reject: (err: unknown) => void }> = [];
 
-  async acquire(): Promise<() => void> {
+  async acquire(signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) {
+      throw new CancelledError();
+    }
     if (!this._locked) {
       this._locked = true;
       return this._release.bind(this);
     }
-    await new Promise<void>((resolve) => {
-      this._waiters.push(resolve);
+    await new Promise<void>((resolve, reject) => {
+      const entry = {
+        resolve: () => {
+          cleanup();
+          resolve();
+        },
+        reject: (err: unknown) => {
+          cleanup();
+          reject(err);
+        },
+      };
+      const onAbort = (): void => {
+        const idx = this._waiters.indexOf(entry);
+        if (idx >= 0) {
+          this._waiters.splice(idx, 1);
+        }
+        reject(new CancelledError());
+      };
+      const cleanup = (): void => {
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      this._waiters.push(entry);
     });
     return this._release.bind(this);
   }
@@ -44,14 +72,14 @@ export class AsyncLock {
   private _release(): void {
     const next = this._waiters.shift();
     if (next) {
-      next();
+      next.resolve();
     } else {
       this._locked = false;
     }
   }
 
-  async run<T>(fn: () => Promise<T> | T): Promise<T> {
-    const release = await this.acquire();
+  async run<T>(fn: () => Promise<T> | T, signal?: AbortSignal): Promise<T> {
+    const release = await this.acquire(signal);
     try {
       return await fn();
     } finally {

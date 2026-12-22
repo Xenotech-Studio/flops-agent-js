@@ -5,6 +5,87 @@
  */
 export { OpenAIStreamClient, OpenAIHttpError } from "./providers/openai.js";
 export type { OpenAIStreamClientOptions } from "./providers/openai.js";
+export {
+  OpenAIRealtimeClient,
+  OpenAIRealtimeSession,
+} from "./providers/openai_realtime.js";
+export type {
+  OpenAIRealtimeAPIMode,
+  OpenAIRealtimeClientOptions,
+  OpenAIRealtimeSessionOptions,
+} from "./providers/openai_realtime.js";
+export {
+  QwenOmniRealtimeClient,
+  QwenOmniRealtimeSession,
+} from "./providers/qwen_omni_realtime.js";
+export type {
+  QwenOmniRealtimeClientOptions,
+  QwenOmniRealtimeSessionOptions,
+  QwenSessionSchemaMode,
+  QwenToolSchemaMode,
+} from "./providers/qwen_omni_realtime.js";
+
+export {
+  AssistantAudioDelta,
+  AssistantAudioDone,
+  AssistantTextDelta,
+  AssistantTextDone,
+  AssistantTranscriptDelta,
+  AssistantTranscriptDone,
+  AudioFormat,
+  DuplicateToolResultError,
+  HistoryFidelityWarning,
+  HistoryReplayReport,
+  HistorySeedApplied,
+  InputAudioCommitted,
+  InterruptionPolicy,
+  PendingToolCall,
+  RealtimeCallSummary,
+  RealtimeCapabilities,
+  RealtimeClient,
+  RealtimeError,
+  RealtimeErrorEvent,
+  RealtimeErrorPolicy,
+  RealtimeHistoryMessage,
+  RealtimeHistorySeed,
+  RealtimeHistoryToolCall,
+  RealtimeHistoryToolResult,
+  RealtimeSession,
+  RealtimeSessionBridge,
+  RealtimeSessionClosedError,
+  RealtimeSessionConfig,
+  RealtimeSessionEnded,
+  RealtimeSessionStarted,
+  RealtimeSessionState,
+  RealtimeSessionStateError,
+  RealtimeToolCallDelta,
+  RealtimeToolCallRequested,
+  RealtimeToolDefinition,
+  RealtimeToolResultRecorded,
+  RealtimeUnsupportedOperationError,
+  ResponseDone,
+  ResponseInterrupted,
+  ResponseStarted,
+  SessionWriteBackEvent,
+  ToolResultDeliveryAmbiguousError,
+  TranscriptionConfig,
+  TurnDetectionConfig,
+  UnknownToolCallError,
+  UserSpeechStarted,
+  UserSpeechStopped,
+  UserTranscriptDelta,
+  UserTranscriptDone,
+  UserTranscriptFailed,
+  build_realtime_history_seed,
+  tool_definitions_from_schemas,
+} from "./realtime/index.js";
+export type {
+  RealtimeCloseReason,
+  RealtimeInputEvent,
+  RealtimeOutputEvent,
+  RealtimeTransportFactory,
+  RealtimeWebSocket,
+} from "./realtime/index.js";
 
 export {
   FinishStreamChunk,
@@ -131,9 +212,10 @@ export {
 
 import * as crypto from "./crypto/index.js";
 import * as executor from "./executor/index.js";
+import * as realtime from "./realtime/index.js";
 import * as tools from "./tools/index.js";
 
-export { crypto, executor, tools };
+export { crypto, executor, realtime, tools };
 
 export const __version__ = "0.3.0";
 
@@ -230,7 +312,63 @@ export const __all__: readonly string[] = [
   "ToolAction",
   "TurnDecision",
   "TurnAction",
+  "OpenAIRealtimeClient",
+  "OpenAIRealtimeSession",
+  "QwenOmniRealtimeClient",
+  "QwenOmniRealtimeSession",
+  "RealtimeClient",
+  "RealtimeSession",
+  "RealtimeSessionState",
+  "RealtimeSessionConfig",
+  "RealtimeCapabilities",
+  "RealtimeErrorPolicy",
+  "AudioFormat",
+  "TurnDetectionConfig",
+  "TranscriptionConfig",
+  "RealtimeToolDefinition",
+  "tool_definitions_from_schemas",
+  "InterruptionPolicy",
+  "RealtimeSessionBridge",
+  "PendingToolCall",
+  "RealtimeCallSummary",
+  "RealtimeHistorySeed",
+  "HistoryReplayReport",
+  "HistoryFidelityWarning",
+  "build_realtime_history_seed",
+  "RealtimeError",
+  "RealtimeSessionStateError",
+  "RealtimeSessionClosedError",
+  "RealtimeUnsupportedOperationError",
+  "UnknownToolCallError",
+  "DuplicateToolResultError",
+  "ToolResultDeliveryAmbiguousError",
+  "RealtimeInputEvent",
+  "RealtimeOutputEvent",
+  "RealtimeSessionStarted",
+  "RealtimeSessionEnded",
+  "UserSpeechStarted",
+  "UserSpeechStopped",
+  "InputAudioCommitted",
+  "UserTranscriptDelta",
+  "UserTranscriptDone",
+  "UserTranscriptFailed",
+  "ResponseStarted",
+  "AssistantAudioDelta",
+  "AssistantAudioDone",
+  "AssistantTranscriptDelta",
+  "AssistantTranscriptDone",
+  "AssistantTextDelta",
+  "AssistantTextDone",
+  "ResponseDone",
+  "ResponseInterrupted",
+  "RealtimeToolCallDelta",
+  "RealtimeToolCallRequested",
+  "RealtimeToolResultRecorded",
+  "HistorySeedApplied",
+  "SessionWriteBackEvent",
+  "RealtimeErrorEvent",
   "crypto",
   "executor",
+  "realtime",
   "tools",
 ];

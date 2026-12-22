@@ -124,6 +124,38 @@
       "types": "./dist/flops_agent/providers/openai.d.ts",
       "import": "./dist/flops_agent/providers/openai.js"
     },
+    "./providers/openai_realtime": {
+      "types": "./dist/flops_agent/providers/openai_realtime.d.ts",
+      "import": "./dist/flops_agent/providers/openai_realtime.js"
+    },
+    "./providers/qwen_omni_realtime": {
+      "types": "./dist/flops_agent/providers/qwen_omni_realtime.d.ts",
+      "import": "./dist/flops_agent/providers/qwen_omni_realtime.js"
+    },
+    "./realtime": {
+      "types": "./dist/flops_agent/realtime/index.d.ts",
+      "import": "./dist/flops_agent/realtime/index.js"
+    },
+    "./realtime/config": {
+      "types": "./dist/flops_agent/realtime/config.d.ts",
+      "import": "./dist/flops_agent/realtime/config.js"
+    },
+    "./realtime/events": {
+      "types": "./dist/flops_agent/realtime/events.d.ts",
+      "import": "./dist/flops_agent/realtime/events.js"
+    },
+    "./realtime/history": {
+      "types": "./dist/flops_agent/realtime/history.d.ts",
+      "import": "./dist/flops_agent/realtime/history.js"
+    },
+    "./realtime/client": {
+      "types": "./dist/flops_agent/realtime/client.d.ts",
+      "import": "./dist/flops_agent/realtime/client.js"
+    },
+    "./realtime/bridge": {
+      "types": "./dist/flops_agent/realtime/bridge.d.ts",
+      "import": "./dist/flops_agent/realtime/bridge.js"
+    },
     "./safety": {
       "types": "./dist/flops_agent/safety/index.d.ts",
       "import": "./dist/flops_agent/safety/index.js"

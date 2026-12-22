@@ -59,28 +59,92 @@ export function normalize_tools(
   return [schemas, fn_map];
 }
 
+export interface ParsedCallableSignature {
+  kind: "empty" | "destructured" | "positional";
+  params: Array<{ name: string; has_default: boolean; is_rest: boolean }>;
+  has_object_rest: boolean;
+}
+
 /**
- * Extract parameter names and default flags from a JS function's source string.
- * (JS runtime adaptation of Python's `inspect.signature(fn)`.)
+ * Parse a JS function's parameter header (comments/defaults ignored cleanly).
  */
-export function extract_function_params(fn: AnyCallable): Array<{ name: string; has_default: boolean; is_rest: boolean }> {
+export function parse_callable_signature(fn: AnyCallable): ParsedCallableSignature {
   const src = Function.prototype.toString.call(fn).trim();
   let paramStr = "";
-  const parenMatch = src.match(/^[^(]*\(([^)]*)\)/);
-  if (parenMatch) {
-    paramStr = parenMatch[1] ?? "";
+  const openIdx = src.indexOf("(");
+  if (openIdx >= 0) {
+    // Match the balanced closing parenthesis for the parameter list only (never body).
+    let depth = 0;
+    let inStr: string | null = null;
+    let inLineComment = false;
+    let inBlockComment = false;
+    let closeIdx = -1;
+    for (let i = openIdx; i < src.length; i++) {
+      const ch = src[i]!;
+      const next = src[i + 1] ?? "";
+      if (inLineComment) {
+        if (ch === "\n") inLineComment = false;
+        continue;
+      }
+      if (inBlockComment) {
+        if (ch === "*" && next === "/") {
+          inBlockComment = false;
+          i++;
+        }
+        continue;
+      }
+      if (inStr) {
+        if (ch === "\\") {
+          i++;
+        } else if (ch === inStr) {
+          inStr = null;
+        }
+        continue;
+      }
+      if (ch === "/" && next === "/") {
+        inLineComment = true;
+        i++;
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        inBlockComment = true;
+        i++;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === "`") {
+        inStr = ch;
+        continue;
+      }
+      if (ch === "(") {
+        depth++;
+      } else if (ch === ")") {
+        depth--;
+        if (depth === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    if (closeIdx > openIdx) {
+      paramStr = src.slice(openIdx + 1, closeIdx);
+    }
   } else {
     const arrowSingle = src.match(/^(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>/);
     if (arrowSingle && arrowSingle[1]) {
-      return [{ name: arrowSingle[1], has_default: false, is_rest: false }];
+      return {
+        kind: "positional",
+        params: [{ name: arrowSingle[1], has_default: false, is_rest: false }],
+        has_object_rest: false,
+      };
     }
-    return [];
+    return { kind: "empty", params: [], has_object_rest: false };
   }
+
   const cleaned = paramStr.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "").trim();
   if (!cleaned) {
-    return [];
+    return { kind: "empty", params: [], has_object_rest: false };
   }
-  // Split top-level comma-separated parameters (respecting nested brackets/braces/parens)
+
   const parts: string[] = [];
   let depth = 0;
   let cur = "";
@@ -102,31 +166,47 @@ export function extract_function_params(fn: AnyCallable): Array<{ name: string; 
     parts.push(cur.trim());
   }
 
+  // First parameter is destructured `{ a, b = 1, ...rest }`
+  if (parts[0] && parts[0].startsWith("{")) {
+    const out: Array<{ name: string; has_default: boolean; is_rest: boolean }> = [];
+    let has_object_rest = false;
+    const innerMatch = parts[0].match(/^\{([\s\S]*)\}/);
+    if (innerMatch && innerMatch[1]) {
+      const inner = innerMatch[1];
+      const keys: string[] = [];
+      let d = 0;
+      let buf = "";
+      for (const ch of inner) {
+        if (ch === "(" || ch === "[" || ch === "{") { d++; buf += ch; }
+        else if (ch === ")" || ch === "]" || ch === "}") { d--; buf += ch; }
+        else if (ch === "," && d === 0) { keys.push(buf.trim()); buf = ""; }
+        else { buf += ch; }
+      }
+      if (buf.trim()) keys.push(buf.trim());
+      for (const kt of keys) {
+        if (!kt) continue;
+        if (kt.startsWith("...")) {
+          has_object_rest = true;
+          continue;
+        }
+        const eqIdx = kt.indexOf("=");
+        const has_default = eqIdx >= 0;
+        const lhs = (has_default ? kt.slice(0, eqIdx) : kt).trim();
+        const colonIdx = lhs.indexOf(":");
+        const keyName = (colonIdx >= 0 ? lhs.slice(0, colonIdx) : lhs).trim();
+        if (/^[A-Za-z_$][\w$]*$/.test(keyName)) {
+          out.push({ name: keyName, has_default, is_rest: false });
+        }
+      }
+    }
+    return { kind: "destructured", params: out, has_object_rest };
+  }
+
   const out: Array<{ name: string; has_default: boolean; is_rest: boolean }> = [];
   for (const p of parts) {
     if (!p) continue;
     if (p.startsWith("...")) {
       out.push({ name: p.slice(3).trim(), has_default: true, is_rest: true });
-      continue;
-    }
-    // Handle destructured single object param `{ a, b = 1 }` -> extract keys!
-    if (p.startsWith("{")) {
-      const innerMatch = p.match(/^\{([^}]*)\}/);
-      if (innerMatch && innerMatch[1]) {
-        const keys = innerMatch[1].split(",");
-        for (const k of keys) {
-          const kt = k.trim();
-          if (!kt || kt.startsWith("...")) continue;
-          const eqIdx = kt.indexOf("=");
-          const has_default = eqIdx >= 0;
-          const lhs = (has_default ? kt.slice(0, eqIdx) : kt).trim();
-          const colonIdx = lhs.indexOf(":");
-          const keyName = (colonIdx >= 0 ? lhs.slice(0, colonIdx) : lhs).trim();
-          if (/^[A-Za-z_$][\w$]*$/.test(keyName)) {
-            out.push({ name: keyName, has_default, is_rest: false });
-          }
-        }
-      }
       continue;
     }
     const eqIdx = p.indexOf("=");
@@ -136,7 +216,15 @@ export function extract_function_params(fn: AnyCallable): Array<{ name: string; 
       out.push({ name: rawName, has_default, is_rest: false });
     }
   }
-  return out;
+  return { kind: "positional", params: out, has_object_rest: false };
+}
+
+/**
+ * Extract parameter names and default flags from a JS function's source string.
+ * (JS runtime adaptation of Python's `inspect.signature(fn)`.)
+ */
+export function extract_function_params(fn: AnyCallable): Array<{ name: string; has_default: boolean; is_rest: boolean }> {
+  return parse_callable_signature(fn).params;
 }
 
 /** Minimal OpenAI tool schema from a callable's signature (params as strings). */

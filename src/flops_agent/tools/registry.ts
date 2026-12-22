@@ -4,7 +4,7 @@
  * Mirror of Python `flops_agent/tools/registry.py`.
  */
 import type { DispatchRecord, ToolArguments, ToolCall, ToolOutcome } from "../entities/contracts.js";
-import type { AnyCallable } from "./schema.js";
+import { type AnyCallable, parse_callable_signature } from "./schema.js";
 
 export const ROUTE_EXECUTOR = "executor";
 
@@ -75,26 +75,74 @@ export class ToolContext {
   }
 }
 
+const _OBJECT_ARG_NAMES = new Set<string>([
+  "args",
+  "arguments_",
+  "params",
+  "kwargs",
+  "input",
+  "payload",
+  "opts",
+  "options",
+  "_args",
+  "_",
+]);
+const _CTX_ARG_NAMES = new Set<string>(["ctx", "context", "_ctx", "_context"]);
+
 /**
  * Wrap a business handler into the unified `(arguments, ctx)` signature.
  *
- * In JS/TS (no native Python `**kwargs`), handlers receive `(argumentsObject, ctx)`
- * with `stream_sink` injected onto a shallow copy of `argumentsObject` when
- * `ctx.stream_sink` is set and the handler's source references `stream_sink` or
- * takes a destructured/object parameter.
+ * Supports destructured JS/TS handlers `({ city, unit = "celsius" }, ctx) => ...`,
+ * object-bag handlers `(args, ctx) => ...`, and positional Python-style handlers
+ * `function get_weather(city, unit = "celsius") { ... }`.
+ * `stream_sink` is injected ONLY when declared in the parameter signature.
  */
 export function kwargs_adapter(fn: AnyCallable): UnifiedToolHandler {
-  const fnSource = Function.prototype.toString.call(fn);
-  const acceptsStreamSink = /\bstream_sink\b/.test(fnSource);
+  const sig = parse_callable_signature(fn);
+  const declaredNames = new Set(sig.params.map((p) => p.name));
+  const acceptsStreamSink = declaredNames.has("stream_sink");
+  const isObjectBagHandler =
+    sig.kind === "empty" ||
+    sig.kind === "destructured" ||
+    (sig.kind === "positional" &&
+      sig.params.length === 1 &&
+      (_OBJECT_ARG_NAMES.has(sig.params[0]!.name) || sig.params[0]!.is_rest)) ||
+    (sig.kind === "positional" &&
+      sig.params.length === 2 &&
+      (_OBJECT_ARG_NAMES.has(sig.params[0]!.name) || _CTX_ARG_NAMES.has(sig.params[1]!.name)));
 
   return async (arguments_: Record<string, unknown>, ctx: ToolContext): Promise<unknown> => {
     let result: unknown;
     if (arguments_ !== null && typeof arguments_ === "object" && !Array.isArray(arguments_)) {
-      const kwargs: Record<string, unknown> = { ...arguments_ };
-      if (ctx.stream_sink !== null && acceptsStreamSink) {
-        kwargs["stream_sink"] = ctx.stream_sink;
+      if (isObjectBagHandler) {
+        const kwargs: Record<string, unknown> = { ...arguments_ };
+        if (ctx.stream_sink !== null && acceptsStreamSink) {
+          kwargs["stream_sink"] = ctx.stream_sink;
+        }
+        result = fn(kwargs, ctx);
+      } else {
+        const nonCtxParams = sig.params.filter((p) => !p.is_rest);
+        const anyMatched = nonCtxParams.some(
+          (p) =>
+            Object.prototype.hasOwnProperty.call(arguments_, p.name) ||
+            p.name === "stream_sink" ||
+            _CTX_ARG_NAMES.has(p.name),
+        );
+        if (!anyMatched && nonCtxParams.length === 1 && Object.keys(arguments_).length > 0) {
+          result = fn({ ...arguments_ }, ctx);
+        } else {
+          const positionalArgs = nonCtxParams.map((p) => {
+            if (p.name === "stream_sink") {
+              return ctx.stream_sink;
+            }
+            if (_CTX_ARG_NAMES.has(p.name)) {
+              return ctx;
+            }
+            return Object.prototype.hasOwnProperty.call(arguments_, p.name) ? arguments_[p.name] : undefined;
+          });
+          result = fn(...positionalArgs);
+        }
       }
-      result = fn(kwargs, ctx);
     } else {
       result = fn(arguments_);
     }

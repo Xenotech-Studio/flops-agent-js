@@ -42,6 +42,8 @@ export class SummaryFoldTelemetry {
   initial_overflow = false;
 }
 
+const _PARAMETERS_BRAND = Symbol("flops_agent.stable_compaction.parameters");
+
 const _PYTHON_FLOAT_PARAMETER_KEYS = new Set<string>([
   "cjk_chars_per_token",
   "global_calibration",
@@ -52,13 +54,32 @@ const _PYTHON_FLOAT_PARAMETER_KEYS = new Set<string>([
   "min_window_fraction",
 ]);
 
-function _canonicalJson(value: unknown, key?: string): string {
+function _formatPythonFloat(value: number): string {
+  if (!Number.isFinite(value)) {
+    return Number.isNaN(value) ? "NaN" : value > 0 ? "Infinity" : "-Infinity";
+  }
+  if (Object.is(value, -0)) {
+    return "-0.0";
+  }
+  const abs = Math.abs(value);
+  if (abs !== 0 && (abs >= 1e16 || abs < 1e-4)) {
+    const exp = value.toExponential();
+    return exp.replace(/e([+-])(\d)$/, "e$10$2");
+  }
+  const s = JSON.stringify(value);
+  return s.includes(".") || s.includes("e") || s.includes("E") ? s : `${s}.0`;
+}
+
+function _canonicalJson(value: unknown, key?: string, inParameters: boolean = false): string {
   if (value === null || value === undefined) {
     return "null";
   }
   if (typeof value === "number") {
-    if (key && _PYTHON_FLOAT_PARAMETER_KEYS.has(key) && Number.isFinite(value) && Number.isInteger(value)) {
-      return `${value}.0`;
+    if (inParameters && key && _PYTHON_FLOAT_PARAMETER_KEYS.has(key)) {
+      return _formatPythonFloat(value);
+    }
+    if (!Number.isFinite(value)) {
+      return Number.isNaN(value) ? "NaN" : value > 0 ? "Infinity" : "-Infinity";
     }
     return JSON.stringify(value);
   }
@@ -66,14 +87,16 @@ function _canonicalJson(value: unknown, key?: string): string {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
-    return "[" + value.map((item) => _canonicalJson(item)).join(",") + "]";
+    return "[" + value.map((item) => _canonicalJson(item, undefined, inParameters)).join(",") + "]";
   }
   if (typeof value === "object") {
-    const keys = Object.keys(value as Record<string, unknown>).sort();
+    const obj = value as Record<string | symbol, unknown>;
+    const nextInParams = inParameters || obj[_PARAMETERS_BRAND] === true;
+    const keys = Object.keys(obj).sort();
     return (
       "{" +
       keys
-        .map((k) => `${JSON.stringify(k)}:${_canonicalJson((value as Record<string, unknown>)[k], k)}`)
+        .map((k) => `${JSON.stringify(k)}:${_canonicalJson(obj[k], k, nextInParams)}`)
         .join(",") +
       "}"
     );
@@ -129,11 +152,13 @@ export function parameters(config: ProjectionConfig, policy: CompactionPolicy): 
     }
     projection[field] = val instanceof Set ? Array.from(val).sort() : val;
   }
-  return {
+  const out = {
     projection,
     compaction: { ...policy },
     renderer: STRATEGY_VERSION,
   };
+  Object.defineProperty(out, _PARAMETERS_BRAND, { value: true, enumerable: false });
+  return out;
 }
 
 export function tool_identity(index: number, message: MessageDict): string {
@@ -734,6 +759,178 @@ export function validate_history(
   }
 }
 
+function _makeLazyView(
+  raw: ReadonlyArray<MessageDict>,
+  prepared: Map<number, MessageDict>,
+): ReadonlyArray<MessageDict> {
+  return new Proxy(raw as MessageDict[], {
+    get(target, prop, receiver) {
+      if (typeof prop === "string") {
+        const num = Number(prop);
+        if (Number.isInteger(num) && num >= 0 && num < target.length && String(num) === prop) {
+          const hit = prepared.get(num);
+          return hit !== undefined ? hit : target[num];
+        }
+      }
+      if (prop === "slice") {
+        return (start?: number, end?: number) => {
+          const n = target.length;
+          let lo = start === undefined ? 0 : start < 0 ? Math.max(0, n + start) : Math.min(n, start);
+          let hi = end === undefined ? n : end < 0 ? Math.max(0, n + end) : Math.min(n, end);
+          const out: MessageDict[] = [];
+          for (let i = lo; i < hi; i++) {
+            const hit = prepared.get(i);
+            out.push(hit !== undefined ? hit : target[i]!);
+          }
+          return out;
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+}
+
+class _LazyHistory {
+  readonly prepare: PrepareMessage;
+  readonly ready_from: number;
+  private readonly _raw: ReadonlyArray<MessageDict>;
+  private readonly _prepared = new Map<number, MessageDict>();
+  readonly view: ReadonlyArray<MessageDict>;
+
+  constructor(messages: ReadonlyArray<MessageDict>, ready_from: number, prepare: PrepareMessage) {
+    this.prepare = prepare;
+    const n = messages.length;
+    let ready = Math.max(0, Math.min(Math.trunc(ready_from), n));
+    while (ready > 0 && ready < n && messages[ready]?.["role"] === "tool") {
+      ready -= 1;
+    }
+    this.ready_from = ready;
+    this._raw = messages;
+    for (let idx = this.ready_from; idx < n; idx++) {
+      this._prepared.set(idx, prepare(messages[idx]!));
+    }
+    this.view = _makeLazyView(messages, this._prepared);
+  }
+
+  body(index: number): MessageDict {
+    const n = this._raw.length;
+    const i = index < 0 ? index + n : index;
+    const hit = this._prepared.get(i);
+    if (hit !== undefined) {
+      return hit;
+    }
+    const prepared = this.prepare(this._raw[i]!);
+    this._prepared.set(i, prepared);
+    return prepared;
+  }
+
+  full(): MessageDict[] {
+    const out: MessageDict[] = [];
+    for (let i = 0; i < this._raw.length; i++) {
+      out.push(this.body(i));
+    }
+    return out;
+  }
+
+  tool_names(start: number, end: number): Record<string, string> {
+    const n = this._raw.length;
+    const needed = new Set<string>();
+    for (let idx = Math.max(0, start); idx < Math.min(end, n); idx++) {
+      const m = this.view[idx];
+      const tcid = m?.["role"] === "tool" ? m["tool_call_id"] : null;
+      if (typeof tcid === "string" && tcid) {
+        needed.add(tcid);
+      }
+    }
+    if (needed.size === 0) {
+      return {};
+    }
+    const names: Record<string, string> = {};
+    const scan = (hi_excl: number, lo_incl: number): void => {
+      for (let idx = hi_excl - 1; idx >= lo_incl; idx--) {
+        if (needed.size === 0) break;
+        if (this.view[idx]?.["role"] !== "assistant") continue;
+        const calls = this.body(idx)["tool_calls"];
+        if (!Array.isArray(calls)) continue;
+        const found: Record<string, string> = {};
+        for (const call of calls) {
+          if (!call || typeof call !== "object" || Array.isArray(call)) continue;
+          const callObj = call as Record<string, unknown>;
+          const fn = callObj["function"];
+          const fnObj = fn && typeof fn === "object" && !Array.isArray(fn) ? (fn as Record<string, unknown>) : {};
+          const tcid = callObj["id"];
+          const name = fnObj["name"];
+          if (typeof tcid === "string" && typeof name === "string") {
+            found[tcid] = name;
+          }
+        }
+        for (const [tcid, name] of Object.entries(found)) {
+          if (needed.has(tcid)) {
+            names[tcid] = name;
+            needed.delete(tcid);
+          }
+        }
+      }
+    };
+
+    scan(n, this.ready_from);
+    if (needed.size > 0 && this.ready_from > 0) {
+      const resolver = (
+        this._raw as { resolve_tool_names?: (ids: Set<string>, opts: { max_index: number }) => Record<string, string> }
+      ).resolve_tool_names;
+      if (typeof resolver === "function") {
+        const resolved = resolver.call(this._raw, new Set(needed), { max_index: this.ready_from });
+        for (const [tcid, name] of Object.entries(resolved)) {
+          if (needed.has(tcid)) {
+            names[tcid] = name;
+            needed.delete(tcid);
+          }
+        }
+      } else {
+        scan(this.ready_from, 0);
+      }
+    }
+    return names;
+  }
+
+  reinject_item(config: ProjectionConfig, index: number): [number, string, string] | null {
+    const tool = this.body(index);
+    if (tool["role"] !== "tool") return null;
+    const tcid = tool["tool_call_id"];
+    let parent: MessageDict | null = null;
+    if (typeof tcid === "string" && tcid) {
+      const finder = (
+        this._raw as { find_tool_call_message?: (id: string, opts: { before_index: number }) => MessageDict | null }
+      ).find_tool_call_message;
+      if (typeof finder === "function") {
+        const raw_parent = finder.call(this._raw, tcid, { before_index: index });
+        if (raw_parent !== null && raw_parent !== undefined) {
+          parent = this.prepare(raw_parent);
+        }
+      } else {
+        for (let j = index - 1; j >= 0; j--) {
+          if (this.view[j]?.["role"] !== "assistant") continue;
+          const calls = this.body(j)["tool_calls"];
+          if (
+            Array.isArray(calls) &&
+            calls.some((c) => c && typeof c === "object" && (c as Record<string, unknown>)["id"] === tcid)
+          ) {
+            parent = this.body(j);
+            break;
+          }
+        }
+      }
+    }
+    const window = parent !== null ? [parent, tool] : [tool];
+    const item = gather_recent_tool_results_for_reinject(config, window, window.length, {
+      k: 1,
+      budget_chars: 2 ** 31 - 1,
+    });
+    if (item.length === 0 || item[0]![0] !== window.length - 1) return null;
+    return [index, item[0]![1], item[0]![2]];
+  }
+}
+
 function _expand(
   config: FrozenConfig,
   messages: ReadonlyArray<MessageDict>,
@@ -741,7 +938,7 @@ function _expand(
   end: number,
   boundary: number,
   fmt: FormatMetadata,
-  options?: { summary_input?: boolean; hard_max_chars?: number; injection_chars?: number },
+  options?: { summary_input?: boolean; hard_max_chars?: number; injection_chars?: number; lazy?: _LazyHistory | null },
 ): MessageDict[] {
   const cfg = options?.summary_input
     ? new FrozenConfig({
@@ -774,8 +971,18 @@ function _expand(
         tiers_by_identity: config.tiers_by_identity,
       })
     : config;
-  const tiers = cfg.compute_tool_tiers(messages, { start, end });
-  const ov = cfg.latest_user_regime_b_override(messages, start, end, fmt, {
+  const lazy = options?.lazy ?? null;
+  let names: Record<string, string> | null = null;
+  let src = messages;
+  if (lazy !== null) {
+    if (start < lazy.ready_from) {
+      throw new ProjectionFailure("projection_window_not_prepared");
+    }
+    src = lazy.view;
+    names = lazy.tool_names(start, end);
+  }
+  const tiers = cfg.compute_tool_tiers(src, { start, end });
+  const ov = cfg.latest_user_regime_b_override(src, start, end, fmt, {
     tool_tiers: tiers,
     inj_chars: options?.injection_chars ?? 0,
     overhead_chars: 0,
@@ -783,20 +990,22 @@ function _expand(
   });
   const overrides = ov ? new Map([[ov[0], ov[1]]]) : null;
   const split = Math.min(end, Math.max(start, boundary));
-  let old = cfg.expand_canonical_to_llm_messages(messages, {
+  let old = cfg.expand_canonical_to_llm_messages(src, {
     start_idx: start,
     end_idx: split,
     format_metadata: fmt,
     tool_tiers: tiers,
     user_trim_overrides: overrides,
+    tool_call_names: names,
   });
   old = ProjectionConfig.prototype.apply_image_recency_policy.call(cfg, old);
-  const newer = cfg.expand_canonical_to_llm_messages(messages, {
+  const newer = cfg.expand_canonical_to_llm_messages(src, {
     start_idx: split,
     end_idx: end,
     format_metadata: fmt,
     tool_tiers: tiers,
     user_trim_overrides: overrides,
+    tool_call_names: names,
   });
   for (const message of newer) {
     old.push(...ProjectionConfig.prototype.apply_image_recency_policy.call(cfg, [message]));
@@ -850,11 +1059,22 @@ export function project(
     prefix_verified?: boolean;
   },
 ): StableProjection {
-  const prepared = options.prepare_message ? messages.map((m) => options.prepare_message!({ ...m })) : messages;
+  const start = Math.trunc(Number(state["tail_start"]));
+  const field = identity_field_of(state);
+  const lazy = options.prepare_message
+    ? new _LazyHistory(messages, start, options.prepare_message)
+    : null;
+  const prepared = lazy ? lazy.view : messages;
   const doCheck = options.check_history ?? true;
   if (doCheck) {
+    const prefix_source: PrefixSource =
+      options.prefix_messages !== undefined && options.prefix_messages !== null
+        ? options.prefix_messages
+        : lazy && field === null
+          ? () => lazy.full()
+          : null;
     validate_history(state, prepared, {
-      prefix_messages: options.prefix_messages,
+      prefix_messages: prefix_source,
       prefix_verified: options.prefix_verified,
     });
   }
@@ -862,7 +1082,6 @@ export function project(
   if ((active ? active.id : null) !== state["active_summary_id"]) {
     throw new ProjectionFailure("torn_context_generation");
   }
-  const start = Math.trunc(Number(state["tail_start"]));
   if (start < 0 || start > prepared.length || adjust_tail_start_for_tool_protocol(prepared, start) !== start) {
     throw new ProjectionFailure("invalid_context_tail_boundary");
   }
@@ -877,7 +1096,9 @@ export function project(
   const picks: Array<[number, string, string]> = [];
   for (const index of (state["reinject_indices"] as number[]) ?? []) {
     if (index >= start || retained.has(String(prepared[index]?.["tool_call_id"]))) continue;
-    const item = _reinject_item_direct(cfg, prepared, index);
+    const item = lazy
+      ? lazy.reinject_item(cfg, index)
+      : _reinject_item_direct(cfg, prepared, index);
     if (item !== null) picks.push(item);
   }
   const reinject = format_reinject_system_content(picks) ?? "";
@@ -895,6 +1116,7 @@ export function project(
     {
       hard_max_chars: Math.trunc(Number(compParams["verbatim_hard_max_chars"] ?? 0)),
       injection_chars: summary.length + reinject.length,
+      lazy,
     },
   );
   const wire = [...prefix, ...tail];
@@ -970,7 +1192,10 @@ export function choose_recent_boundary(
     prepare_message?: PrepareMessage | null;
   },
 ): BoundaryChoice {
-  const msgs = options.prepare_message ? messages.map((m) => options.prepare_message!({ ...m })) : messages;
+  const lazy = options.prepare_message
+    ? new _LazyHistory(messages, previous_end, options.prepare_message)
+    : null;
+  const msgs = lazy ? lazy.view : messages;
   const count = msgs.length;
   const recent = Math.max(0, Math.trunc(policy.reserved_tail_messages));
   if (count - recent <= previous_end) {
@@ -1031,6 +1256,7 @@ export function choose_recent_boundary(
   const total = (boundary: number): number => {
     const tail = _expand(aged, msgs, boundary, count, count, options.format_metadata, {
       hard_max_chars: policy.verbatim_hard_max_chars,
+      lazy,
     });
     return base + _projection_wire_tokens(aged, tail);
   };

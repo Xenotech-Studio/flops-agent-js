@@ -4,25 +4,30 @@
  * Mirror of Python `flops_agent/seams/run_store.py`.
  */
 import type { DispatchRecord } from "../entities/contracts.js";
+import type { MaybePromise } from "./database.js";
 
 export interface RunStore {
-  create_run(run_id: string, owner_id: string, session_id: string): void;
-  append_chunks(run_id: string, parts: unknown[]): void;
-  replace_chunk?(run_id: string, index: number, part: unknown): boolean;
-  mark_finished(run_id: string, status?: string): void;
-  mark_interrupted(run_id: string): void;
-  request_stop?(run_id: string): void;
-  stop_requested?(run_id: string): boolean;
-  list_active_run_ids?(): string[];
-  mark_resuming?(run_id: string): number;
-  delete_run?(run_id: string): void;
-  get_meta(run_id: string): RunMeta | null;
-  get_latest_run_id?(owner_id: string, session_id: string): string;
-  buffer_range(run_id: string, start: number): unknown[];
-  buffer_len?(run_id: string): number;
-  record_dispatch?(run_id: string, tool_call_id: string, record: Readonly<Record<string, unknown>>): void;
-  pending_dispatches?(run_id: string): Record<string, DispatchRecord>;
-  clear_dispatches?(run_id: string): void;
+  create_run(run_id: string, owner_id: string, session_id: string): MaybePromise<void>;
+  append_chunks(run_id: string, parts: unknown[]): MaybePromise<void>;
+  replace_chunk?(run_id: string, index: number, part: unknown): MaybePromise<boolean>;
+  mark_finished(run_id: string, status?: string): MaybePromise<void>;
+  mark_interrupted(run_id: string): MaybePromise<void>;
+  request_stop?(run_id: string): MaybePromise<void>;
+  stop_requested?(run_id: string): MaybePromise<boolean>;
+  list_active_run_ids?(): MaybePromise<string[]>;
+  mark_resuming?(run_id: string): MaybePromise<number>;
+  delete_run?(run_id: string): MaybePromise<void>;
+  get_meta(run_id: string): MaybePromise<RunMeta | null>;
+  get_latest_run_id?(owner_id: string, session_id: string): MaybePromise<string>;
+  buffer_range(run_id: string, start: number): MaybePromise<unknown[]>;
+  buffer_len?(run_id: string): MaybePromise<number>;
+  record_dispatch?(
+    run_id: string,
+    tool_call_id: string,
+    record: Readonly<Record<string, unknown>>,
+  ): MaybePromise<void>;
+  pending_dispatches?(run_id: string): MaybePromise<Record<string, DispatchRecord>>;
+  clear_dispatches?(run_id: string): MaybePromise<void>;
 }
 
 export class RunMeta {
