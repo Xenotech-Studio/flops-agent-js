@@ -151,6 +151,8 @@ export interface ProjectionConfigOptions {
   user_msg_soft_trim_max_chars?: number;
   user_latest_msg_min_chars?: number;
   user_msg_soft_trim_exempt_meta?: boolean;
+  user_soft_trim_exempt_field?: string;
+  user_soft_trim_exempt_predicate?: ((msg: MessageDict) => boolean) | null;
   toolcall_args_soft_trim_enabled?: boolean;
   toolcall_args_soft_trim_max_chars?: number;
   sanitize_tool_content?: (x: unknown) => unknown;
@@ -181,6 +183,8 @@ export class ProjectionConfig {
   user_msg_soft_trim_max_chars: number;
   user_latest_msg_min_chars: number;
   user_msg_soft_trim_exempt_meta: boolean;
+  user_soft_trim_exempt_field: string;
+  user_soft_trim_exempt_predicate: ((msg: MessageDict) => boolean) | null;
   toolcall_args_soft_trim_enabled: boolean;
   toolcall_args_soft_trim_max_chars: number;
 
@@ -211,6 +215,8 @@ export class ProjectionConfig {
     this.user_msg_soft_trim_max_chars = options.user_msg_soft_trim_max_chars ?? 600;
     this.user_latest_msg_min_chars = options.user_latest_msg_min_chars ?? 4_000;
     this.user_msg_soft_trim_exempt_meta = options.user_msg_soft_trim_exempt_meta ?? true;
+    this.user_soft_trim_exempt_field = options.user_soft_trim_exempt_field ?? "isMeta";
+    this.user_soft_trim_exempt_predicate = options.user_soft_trim_exempt_predicate ?? null;
     this.toolcall_args_soft_trim_enabled = options.toolcall_args_soft_trim_enabled ?? true;
     this.toolcall_args_soft_trim_max_chars = options.toolcall_args_soft_trim_max_chars ?? 4_000;
 
@@ -369,7 +375,23 @@ export class ProjectionConfig {
   }
 
   user_soft_trim_exempt(msg: MessageDict): boolean {
-    return Boolean(this.user_msg_soft_trim_exempt_meta && msg["isMeta"]);
+    if (!this.user_msg_soft_trim_exempt_meta) {
+      return false;
+    }
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+      return false;
+    }
+    if (this.user_soft_trim_exempt_predicate !== null) {
+      return Boolean(this.user_soft_trim_exempt_predicate(msg));
+    }
+    const field =
+      typeof this.user_soft_trim_exempt_field === "string"
+        ? this.user_soft_trim_exempt_field.trim()
+        : "";
+    if (!field) {
+      return false;
+    }
+    return Boolean(msg[field]);
   }
 
   trim_user_content(content: unknown, max_chars: number): unknown {
@@ -1472,7 +1494,7 @@ export async function default_summarize(
   const prompt_template = options.prompt_template ?? FROM_SCRATCH_SUMMARY_PROMPT;
   const system_prompt = options.system_prompt ?? DEFAULT_SUMMARIZER_SYSTEM_PROMPT;
   const temperature = options.temperature ?? 0.2;
-  const user_prompt = prompt_template.replace("{transcript}", options.transcript);
+  const user_prompt = prompt_template.replace("{transcript}", () => options.transcript);
   const result = await complete({
     model: options.model,
     messages: [

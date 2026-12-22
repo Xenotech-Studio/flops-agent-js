@@ -43,6 +43,9 @@ export class Query {
     if (Array.isArray(this.content)) {
       return this.content.length === 0;
     }
+    if (this.content && typeof this.content === "object") {
+      return Object.keys(this.content as Record<string, unknown>).length === 0;
+    }
     return !this.content;
   }
 

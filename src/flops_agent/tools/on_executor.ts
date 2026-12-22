@@ -234,6 +234,25 @@ export interface RegisterOnExecutorOptions {
   group?: PackageCopy | null;
   basic?: PackageCopy | null;
   package_requires?: Iterable<string>;
+  tool_definitions?: Readonly<Record<string, Readonly<Record<string, unknown>>>> | null;
+}
+
+function _validated_tool_override(
+  expected_name: string,
+  raw_def: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const copied = structuredClone(raw_def) as Record<string, unknown>;
+  const fn_raw = copied["function"];
+  if (!fn_raw || typeof fn_raw !== "object" || Array.isArray(fn_raw)) {
+    throw new Error(`tool definition for '${expected_name}' requires a 'function' mapping`);
+  }
+  const actual_name = String((fn_raw as Record<string, unknown>)["name"] ?? "").trim();
+  if (actual_name !== expected_name) {
+    throw new Error(
+      `tool definition key '${expected_name}' does not match function.name '${actual_name}'`,
+    );
+  }
+  return copied;
 }
 
 function _ensure_package(
@@ -266,6 +285,21 @@ export function register_on_executor_package(
   registry: ToolRegistry | null = null,
   options?: RegisterOnExecutorOptions,
 ): string[] {
+  const known_names = new Set(
+    BASIC_TOOLS.map((t) => String((t["function"] as Record<string, unknown>)["name"])),
+  );
+  const overrides = new Map<string, Record<string, unknown>>();
+  if (options?.tool_definitions != null) {
+    for (const [override_name, override_def] of Object.entries(options.tool_definitions)) {
+      if (!known_names.has(override_name)) {
+        const expected = Array.from(known_names).sort().join(", ");
+        throw new Error(
+          `Unknown on_executor basic tool override '${override_name}'; expected one of [${expected}]`,
+        );
+      }
+      overrides.set(override_name, _validated_tool_override(override_name, override_def));
+    }
+  }
   const reg = registry ?? DEFAULT_REGISTRY;
   _ensure_package(reg, PACKAGE_PATH, options?.group, DEFAULT_GROUP_NAME, DEFAULT_GROUP_DESCRIPTION, DEFAULT_GROUP_PROMPT);
   _ensure_package(reg, BASIC_PATH, options?.basic, DEFAULT_BASIC_NAME, DEFAULT_BASIC_DESCRIPTION, DEFAULT_BASIC_PROMPT);
@@ -278,7 +312,8 @@ export function register_on_executor_package(
   for (const tool_def of BASIC_TOOLS) {
     const fn = tool_def["function"] as Record<string, unknown>;
     const name = String(fn["name"]);
-    reg.register_tool(BASIC_PATH, name, tool_def, null, {
+    const effective_def = overrides.get(name) ?? (structuredClone(tool_def) as Record<string, unknown>);
+    reg.register_tool(BASIC_PATH, name, effective_def, null, {
       requires: [...(BASIC_TOOL_REQUIRES[name] ?? [])],
       route: ROUTE_EXECUTOR,
     });

@@ -69,3 +69,12 @@ This document records the 1:1 structural, API, behavioral, and runtime-adaptatio
 | `class Error` event name | `export class Error` in `entities/events.ts` (referencing `globalThis.Error` internally) | Preserves exact Python export name; consumers can alias `import { Error as ErrorEvent } from "flops_agent_js"`. |
 | `Verdict.parse(raw)` on `str, Enum` | `parse_verdict(raw)` and `VerdictHelper.parse(raw)` | TS `enum` cannot declare static methods directly; `VerdictHelper` attaches `.parse()`. |
 | `_LazyHistory` lazy slicing proxy | Eager `prepare_message` mapping in `project()` / `choose_recent_boundary()` | JS arrays lack Python `Sequence.__getitem__(slice)`; full functional parity preserved, lazy-decryption optimization noted as future enhancement if huge encrypted histories are loaded via custom sequences. |
+
+## 3. Python v0.4.0 Parity Status & Explicit Gaps
+
+Local commits on top of the published npm package `flops_agent_js@0.3.0` bring core kernel parity with Python `flops-agent` v0.4.0:
+- Added `Runtime.patch_session_meta(session, patch, { keys })` and `Runtime.clear_session_suspended_if(session, predicate, { keys })` inside the per-session serialized I/O lane, with shared lock maps across `with_overrides()` when `database` is unchanged and idle-lock eviction.
+- Added async-returning `Database` awaiting in `Runtime.load_session`, `save_session`, `persist_session_delta`, and `replace_session_message`, and fixed `with_overrides({ completion_kwargs })` merging.
+- Added `ProjectionConfig.user_soft_trim_exempt_field` (default `"isMeta"`), `user_soft_trim_exempt_predicate`, v0.3.0 rollback-compatible `parameters()` omission, and strict `frozen_config()` validation in `stable_compaction.ts`.
+- Added validated `tool_definitions` overrides with deep-copying in `register_on_executor_package`.
+- **Not yet ported from Python v0.4.0**: `flops_agent.realtime` (`RealtimeClient`, `RealtimeSession`, `RealtimeSessionBridge`, `OpenAIRealtimeClient`, `QwenOmniRealtimeClient`, and realtime history seeding). Realtime multimodal sessions remain Python-only for now.

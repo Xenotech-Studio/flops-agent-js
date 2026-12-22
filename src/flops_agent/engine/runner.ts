@@ -541,12 +541,14 @@ export class Runner {
   private async _await_with_steer(
     operation: (signal: AbortSignal) => Promise<boolean>,
   ): Promise<boolean | null> {
+    let on_drive_abort: (() => void) | null = null;
     const work = new CancellableTask<boolean>((signal) => {
       if (this._drive_signal) {
         if (this._drive_signal.aborted) {
           work.cancel();
         } else {
-          this._drive_signal.addEventListener("abort", () => work.cancel(), { once: true });
+          on_drive_abort = () => work.cancel();
+          this._drive_signal.addEventListener("abort", on_drive_abort, { once: true });
         }
       }
       return operation(signal);
@@ -599,6 +601,9 @@ export class Runner {
         }
       }
     } finally {
+      if (this._drive_signal && on_drive_abort) {
+        this._drive_signal.removeEventListener("abort", on_drive_abort);
+      }
       const cancelled_work = !work.done();
       for (const task of tasks) {
         if (!task.done()) {
@@ -1252,7 +1257,7 @@ export class Runner {
     } else {
       messages.push({
         role: "system",
-        content: SILENT_REPLY_NUDGE_TEMPLATE.replace("{reasoning}", reasoning),
+        content: SILENT_REPLY_NUDGE_TEMPLATE.replace("{reasoning}", () => reasoning),
       });
     }
     const nextReq: Record<string, unknown> = { ...request, messages };

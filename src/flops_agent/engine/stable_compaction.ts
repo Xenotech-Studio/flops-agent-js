@@ -90,14 +90,27 @@ const _PROJECTION_DATA_FIELDS: ReadonlyArray<keyof ProjectionConfigOptions> = [
   "user_msg_soft_trim_max_chars",
   "user_latest_msg_min_chars",
   "user_msg_soft_trim_exempt_meta",
+  "user_soft_trim_exempt_field",
   "toolcall_args_soft_trim_enabled",
   "toolcall_args_soft_trim_max_chars",
 ];
+
+const _OMIT_IF_DEFAULT_PROJECTION_FIELDS: Readonly<Record<string, unknown>> = {
+  user_soft_trim_exempt_field: "isMeta",
+};
+
+const _VALID_SERIALIZED_PROJECTION_FIELDS = new Set<string>(_PROJECTION_DATA_FIELDS);
 
 export function parameters(config: ProjectionConfig, policy: CompactionPolicy): Record<string, unknown> {
   const projection: Record<string, unknown> = {};
   for (const field of _PROJECTION_DATA_FIELDS) {
     const val = config[field];
+    if (
+      Object.prototype.hasOwnProperty.call(_OMIT_IF_DEFAULT_PROJECTION_FIELDS, field) &&
+      val === _OMIT_IF_DEFAULT_PROJECTION_FIELDS[field]
+    ) {
+      continue;
+    }
     projection[field] = val instanceof Set ? Array.from(val).sort() : val;
   }
   return {
@@ -559,18 +572,47 @@ export function frozen_config(config: ProjectionConfig, state: Record<string, un
   if (state["strategy_version"] !== STRATEGY_VERSION || state["schema_version"] !== 1) {
     throw new ProjectionFailure("unsupported_context_strategy");
   }
-  const saved = ((state["parameters"] as Record<string, unknown>)["projection"] ?? {}) as Record<string, unknown>;
+  const params_raw = state["parameters"];
+  if (!params_raw || typeof params_raw !== "object" || Array.isArray(params_raw)) {
+    throw new ProjectionFailure("unsupported_projection_parameters");
+  }
+  const saved_raw = (params_raw as Record<string, unknown>)["projection"];
+  if (!saved_raw || typeof saved_raw !== "object" || Array.isArray(saved_raw)) {
+    throw new ProjectionFailure("unsupported_projection_parameters");
+  }
+  const saved = saved_raw as Record<string, unknown>;
+  const unknown = Object.keys(saved)
+    .filter((k) => !_VALID_SERIALIZED_PROJECTION_FIELDS.has(k))
+    .sort();
+  if (unknown.length > 0) {
+    throw new ProjectionFailure(`unsupported_projection_parameters:${unknown.join(",")}`);
+  }
+  const tiers_raw = state["tool_tiers"];
+  if (tiers_raw !== undefined && tiers_raw !== null && (typeof tiers_raw !== "object" || Array.isArray(tiers_raw))) {
+    throw new ProjectionFailure("invalid_projection_parameters");
+  }
   const opts: Record<string, unknown> = {};
   for (const field of _PROJECTION_DATA_FIELDS) {
     opts[field] = config[field];
   }
+  Object.assign(opts, _OMIT_IF_DEFAULT_PROJECTION_FIELDS);
   Object.assign(opts, saved);
   opts["sanitize_tool_content"] = config.sanitize_tool_content;
   opts["sanitize_tool_text"] = config.sanitize_tool_text;
-  opts["tool_soft_trim_exempt_names"] = new Set((opts["tool_soft_trim_exempt_names"] as string[]) ?? []);
+  opts["user_soft_trim_exempt_predicate"] = config.user_soft_trim_exempt_predicate;
+  const exempt_raw = opts["tool_soft_trim_exempt_names"];
+  if (
+    typeof exempt_raw === "string" ||
+    exempt_raw === null ||
+    exempt_raw === undefined ||
+    typeof (exempt_raw as Iterable<unknown>)[Symbol.iterator] !== "function"
+  ) {
+    throw new ProjectionFailure("invalid_projection_parameters");
+  }
+  opts["tool_soft_trim_exempt_names"] = new Set(Array.from(exempt_raw as Iterable<string>));
   return new FrozenConfig({
     ...(opts as ProjectionConfigOptions),
-    tiers_by_identity: (state["tool_tiers"] as Record<string, string>) ?? null,
+    tiers_by_identity: (tiers_raw as Record<string, string>) ?? null,
   });
 }
 

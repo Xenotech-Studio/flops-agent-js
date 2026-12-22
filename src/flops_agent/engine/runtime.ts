@@ -144,7 +144,7 @@ export class Runtime {
   on_session_run_marked: ((session: Session, run_id: string) => void) | null = null;
   on_session_run_cleared: ((session: Session, run_id: string, reason: string) => void) | null = null;
   stop_poll_interval: number = 0.5;
-  private _database_locks = new Map<string, AsyncLock>();
+  private _database_locks = new Map<string, { lock: AsyncLock; refs: number }>();
 
   constructor(options: RuntimeOptions = {}) {
     this.llm = options.llm ?? null;
@@ -192,14 +192,36 @@ export class Runtime {
     this.runs = new RunPool();
   }
 
+  private async _with_database_lock<T>(
+    session_id: string,
+    owner_id: string,
+    fn: () => T | Promise<T>,
+  ): Promise<T> {
+    const key = `${owner_id}\0${session_id}`;
+    let entry = this._database_locks.get(key);
+    if (!entry) {
+      entry = { lock: new AsyncLock(), refs: 0 };
+      this._database_locks.set(key, entry);
+    }
+    entry.refs += 1;
+    try {
+      return await entry.lock.run(fn);
+    } finally {
+      entry.refs -= 1;
+      if (entry.refs <= 0 && this._database_locks.get(key) === entry) {
+        this._database_locks.delete(key);
+      }
+    }
+  }
+
   private _database_lock_for(session_id: string, owner_id: string): AsyncLock {
     const key = `${owner_id}\0${session_id}`;
-    let lock = this._database_locks.get(key);
-    if (!lock) {
-      lock = new AsyncLock();
-      this._database_locks.set(key, lock);
+    let entry = this._database_locks.get(key);
+    if (!entry) {
+      entry = { lock: new AsyncLock(), refs: 0 };
+      this._database_locks.set(key, entry);
     }
-    return lock;
+    return entry.lock;
   }
 
   private _database_lock(session: Session): AsyncLock {
@@ -207,7 +229,7 @@ export class Runtime {
   }
 
   private async _database_call<T>(session: Session, fn: () => T | Promise<T>): Promise<T> {
-    return await this._database_lock(session).run(() => fn());
+    return await this._with_database_lock(session.session_id, session.owner_id, fn);
   }
 
   // ── Per-session run-state convenience surface ───────────────────────────
@@ -309,15 +331,33 @@ export class Runtime {
     }
   }
 
-  private async _patch_session_meta_async(session: Session, fields: Record<string, unknown>): Promise<void> {
+  async patch_session_meta(
+    session: Session,
+    patch: Readonly<Record<string, unknown>>,
+    options?: { keys?: Readonly<Record<string, unknown>> | null },
+  ): Promise<void> {
     const database = this.database;
     if (database === null || typeof database.patch_meta !== "function") {
       return;
     }
+    const payload = { ...patch };
+    if (Object.keys(payload).length === 0) {
+      return;
+    }
+    await this._database_call(session, () =>
+      database.patch_meta(session.session_id, payload, {
+        owner_id: session.owner_id,
+        keys: options?.keys ?? null,
+      }),
+    );
+  }
+
+  private async _patch_session_meta_async(session: Session, fields: Record<string, unknown>): Promise<void> {
+    if (Object.keys(fields).length === 0) {
+      return;
+    }
     try {
-      await this._database_call(session, () =>
-        database.patch_meta(session.session_id, { ...fields }, { owner_id: session.owner_id }),
-      );
+      await this.patch_session_meta(session, fields);
     } catch (err) {
       console.error(`patch session meta failed session=${session.session_id}`, err);
     }
@@ -811,6 +851,43 @@ export class Runtime {
     await this._clear_session_suspended_async(session, options?.run_id ?? "");
   }
 
+  async clear_session_suspended_if(
+    session: Session,
+    predicate: (stored: unknown) => boolean,
+    options?: { keys?: Readonly<Record<string, unknown>> | null },
+  ): Promise<boolean> {
+    const database = this.database;
+    const keys = options?.keys ?? null;
+    return await this._database_call(session, async () => {
+      let stored: unknown = null;
+      if (database !== null) {
+        const meta_now =
+          (await Promise.resolve(
+            database.load_meta(session.session_id, { owner_id: session.owner_id, keys }),
+          )) ?? {};
+        stored = meta_now[session.suspended_field];
+      } else if (session.meta) {
+        stored = session.meta[session.suspended_field];
+      }
+      if (!predicate(stored)) {
+        return false;
+      }
+      if (session.meta) {
+        delete session.meta[session.suspended_field];
+      }
+      if (database !== null && typeof database.patch_meta === "function") {
+        await Promise.resolve(
+          database.patch_meta(
+            session.session_id,
+            { [session.suspended_field]: null },
+            { owner_id: session.owner_id, keys },
+          ),
+        );
+      }
+      return true;
+    });
+  }
+
   // ── Out-of-turn input delivery ───────────────────────────────────────────
 
   deliver(session_id: string, message: MessageDict, options?: { when?: string }): void {
@@ -902,11 +979,37 @@ export class Runtime {
     },
   ): Promise<Session | null> {
     const owner_id = options?.owner_id ?? "";
-    return await this._database_lock_for(session_id, owner_id).run(() =>
-      options?.create_if_missing === false
-        ? this.load_session_sync(session_id, { ...options, create_if_missing: false })
-        : this.load_session_sync(session_id, { ...options, create_if_missing: true }),
-    );
+    const keys = options?.keys ?? null;
+    const create_if_missing = options?.create_if_missing ?? true;
+    return await this._with_database_lock(session_id, owner_id, async () => {
+      let meta: Record<string, unknown> | null = null;
+      let messages: MessageDict[] = [];
+      let exists = false;
+      if (this.database !== null) {
+        meta = await Promise.resolve(this.database.load_meta(session_id, { owner_id, keys }));
+        if (typeof this.database.open_session_messages === "function") {
+          const opened = await Promise.resolve(
+            this.database.open_session_messages(session_id, { owner_id, keys, meta }),
+          );
+          messages = opened ?? [];
+          exists = meta !== null || messages.length > 0;
+        } else {
+          const count = await Promise.resolve(this.database.count_messages(session_id, { owner_id }));
+          exists = meta !== null || count > 0;
+          if (exists) {
+            messages = await Promise.resolve(this.database.load_messages(session_id, { owner_id, keys }));
+          }
+        }
+      }
+      if (!exists && !create_if_missing) {
+        return null;
+      }
+      return new this.session_class(session_id, {
+        owner_id,
+        messages,
+        meta: { ...(meta ?? {}) },
+      });
+    });
   }
 
   save_session_sync(
@@ -934,7 +1037,65 @@ export class Runtime {
     session: Session,
     options?: { keys?: Readonly<Record<string, unknown>> | null },
   ): Promise<void> {
-    await this._database_lock(session).run(() => this.save_session_sync(session, options));
+    const database = this.database;
+    const keys = options?.keys ?? null;
+    if (database === null) {
+      return;
+    }
+    await this._database_call(session, async () => {
+      await Promise.resolve(
+        database.create_session(session.session_id, {
+          owner_id: session.owner_id,
+          meta: { ...(session.meta ?? {}) },
+        }),
+      );
+      await this._sync_session_async(database, session, { keys });
+      if (session.meta && Object.keys(session.meta).length > 0) {
+        await Promise.resolve(
+          database.patch_meta(session.session_id, { ...session.meta }, {
+            owner_id: session.owner_id,
+            keys,
+          }),
+        );
+      }
+    });
+  }
+
+  private async _sync_session_async(
+    database: Database,
+    session: Session,
+    options?: { keys?: Readonly<Record<string, unknown>> | null },
+  ): Promise<number> {
+    const keys = options?.keys ?? null;
+    if (typeof database.synchronize_session === "function") {
+      return await Promise.resolve(database.synchronize_session(session, { keys }));
+    }
+    const session_id = session.session_id;
+    const owner = session.owner_id;
+    const stored = await Promise.resolve(database.count_messages(session_id, { owner_id: owner }));
+    const current = session.messages.length;
+    if (current > stored) {
+      await Promise.resolve(
+        database.append_messages(session_id, session.messages.slice(stored), {
+          owner_id: owner,
+          keys,
+        }),
+      );
+      return current - stored;
+    }
+    if (current < stored) {
+      await Promise.resolve(database.truncate_messages(session_id, { keep: current, owner_id: owner }));
+      return current - stored;
+    }
+    if (current > 0 && typeof database.replace_message === "function") {
+      await Promise.resolve(
+        database.replace_message(session_id, current - 1, session.messages[current - 1]!, {
+          owner_id: owner,
+          keys,
+        }),
+      );
+    }
+    return 0;
   }
 
   async persist_session_delta(
@@ -945,7 +1106,7 @@ export class Runtime {
     if (database === null) {
       return 0;
     }
-    return await this._database_lock(session).run(() => sync_session(database, session, options));
+    return await this._database_call(session, () => this._sync_session_async(database, session, options));
   }
 
   async replace_session_message(
@@ -962,11 +1123,13 @@ export class Runtime {
     ) {
       return;
     }
-    await this._database_lock(session).run(() => {
-      database.replace_message!(session.session_id, index, session.messages[index]!, {
-        owner_id: session.owner_id,
-        keys: options?.keys ?? null,
-      });
+    await this._database_call(session, async () => {
+      await Promise.resolve(
+        database.replace_message!(session.session_id, index, session.messages[index]!, {
+          owner_id: session.owner_id,
+          keys: options?.keys ?? null,
+        }),
+      );
     });
   }
 
@@ -1153,6 +1316,15 @@ export class Runtime {
   }
 
   with_overrides(overrides: RuntimeOptions): Runtime {
+    const merged_completion_kwargs: Record<string, unknown> = {
+      ...this.completion_kwargs,
+      ...(overrides.completion_kwargs ?? {}),
+    };
+    for (const [k, v] of Object.entries(overrides)) {
+      if (!_KNOWN_RUNTIME_OPTION_KEYS.has(k)) {
+        merged_completion_kwargs[k] = v;
+      }
+    }
     const base: RuntimeOptions = {
       llm: this.llm,
       tools: this.tools,
@@ -1172,14 +1344,17 @@ export class Runtime {
       silent_reply_max_rescues: this.silent_reply_max_rescues,
       llm_stream_retry: this.llm_stream_retry,
       registry: this.registry,
-      ...this.completion_kwargs,
       ...overrides,
+      completion_kwargs: merged_completion_kwargs,
     };
     const derived = new Runtime(base);
     derived.on_session_run_marked = this.on_session_run_marked;
     derived.on_session_run_cleared = this.on_session_run_cleared;
     derived.stop_poll_interval = this.stop_poll_interval;
     derived.runs = this.runs;
+    if (derived.database === this.database) {
+      derived._database_locks = this._database_locks;
+    }
     return derived;
   }
 
