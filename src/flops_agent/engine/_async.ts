@@ -201,6 +201,9 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       }
       resolve();
     }, Math.max(0, ms));
+    if (typeof (timer as { unref?: () => void }).unref === "function") {
+      (timer as { unref: () => void }).unref();
+    }
     const onAbort = (): void => {
       clearTimeout(timer);
       reject(new CancelledError());

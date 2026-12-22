@@ -7,7 +7,7 @@ import crypto from "node:crypto";
 import type { Agent } from "../entities/agent.js";
 import { Query } from "../entities/query.js";
 import { type MessageDict, Session, type SessionOptions } from "../entities/session.js";
-import { type Database, InMemoryDatabase, sync_session } from "../seams/database.js";
+import { type Database, InMemoryDatabase, type MaybePromise, sync_session } from "../seams/database.js";
 import { DefaultToolExecutor, type ToolExecutor } from "../seams/executor.js";
 import { type Inbox, MemoryInbox } from "../seams/inbox.js";
 import type { LLMStreamClient } from "../seams/llm_client.js";
@@ -18,6 +18,18 @@ import { WireCodec } from "../wire.js";
 import { AsyncLock, CancellableTask, CancelledError, sleep } from "./_async.js";
 import { type Coalescer, Run, type RunOptions, RunPool, SessionRunActiveError } from "./execution.js";
 import { Runner, type RunnerConstructor } from "./runner.js";
+
+function _syncDbResult<T>(value: MaybePromise<T>, op: string): T {
+  if (
+    value !== null &&
+    value !== undefined &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as PromiseLike<unknown>).then === "function"
+  ) {
+    throw new TypeError(`${op} requires a synchronous Database implementation; use the async Runtime method instead.`);
+  }
+  return value as T;
+}
 
 const _RETRYABLE_STREAM_EXC_NAMES = new Set<string>([
   "MidStreamFallbackError",
@@ -212,20 +224,6 @@ export class Runtime {
         this._database_locks.delete(key);
       }
     }
-  }
-
-  private _database_lock_for(session_id: string, owner_id: string): AsyncLock {
-    const key = `${owner_id}\0${session_id}`;
-    let entry = this._database_locks.get(key);
-    if (!entry) {
-      entry = { lock: new AsyncLock(), refs: 0 };
-      this._database_locks.set(key, entry);
-    }
-    return entry.lock;
-  }
-
-  private _database_lock(session: Session): AsyncLock {
-    return this._database_lock_for(session.session_id, session.owner_id);
   }
 
   private async _database_call<T>(session: Session, fn: () => T | Promise<T>): Promise<T> {
@@ -472,7 +470,11 @@ export class Runtime {
       let stored = "";
       if (this.database !== null) {
         try {
-          const meta_now = this.database.load_meta(session.session_id, { owner_id: session.owner_id }) ?? {};
+          const meta_now =
+            _syncDbResult(
+              this.database.load_meta(session.session_id, { owner_id: session.owner_id }),
+              "load_meta",
+            ) ?? {};
           stored = String(meta_now[f] ?? "").trim();
         } catch {
           stored = String(session.meta[f] ?? "").trim();
@@ -527,7 +529,7 @@ export class Runtime {
     const database = this.database;
     try {
       let clearedStored: string | null = null;
-      await this._database_lock(session).run(async () => {
+      await this._database_call(session, async () => {
         let stored = "";
         if (database !== null) {
           try {
@@ -722,7 +724,11 @@ export class Runtime {
       let stored: unknown = null;
       if (this.database !== null) {
         try {
-          const meta_now = this.database.load_meta(session.session_id, { owner_id: session.owner_id }) ?? {};
+          const meta_now =
+            _syncDbResult(
+              this.database.load_meta(session.session_id, { owner_id: session.owner_id }),
+              "load_meta",
+            ) ?? {};
           stored = meta_now[f];
         } catch {
           stored = session.meta[f];
@@ -775,7 +781,7 @@ export class Runtime {
   private async _clear_session_suspended_async(session: Session, run_id: string = ""): Promise<void> {
     const database = this.database;
     try {
-      await this._database_lock(session).run(async () => {
+      await this._database_call(session, async () => {
         let stored: unknown = null;
         if (database !== null) {
           try {
@@ -931,16 +937,19 @@ export class Runtime {
     let messages: MessageDict[] = [];
     let exists = false;
     if (this.database !== null) {
-      meta = this.database.load_meta(session_id, { owner_id, keys });
+      meta = _syncDbResult(this.database.load_meta(session_id, { owner_id, keys }), "load_meta");
       if (typeof this.database.open_session_messages === "function") {
-        const opened = this.database.open_session_messages(session_id, { owner_id, keys, meta });
+        const opened = _syncDbResult(
+          this.database.open_session_messages(session_id, { owner_id, keys, meta }),
+          "open_session_messages",
+        );
         messages = opened ?? [];
         exists = meta !== null || messages.length > 0;
       } else {
-        const count = this.database.count_messages(session_id, { owner_id });
+        const count = _syncDbResult(this.database.count_messages(session_id, { owner_id }), "count_messages");
         exists = meta !== null || count > 0;
         if (exists) {
-          messages = this.database.load_messages(session_id, { owner_id, keys });
+          messages = _syncDbResult(this.database.load_messages(session_id, { owner_id, keys }), "load_messages");
         }
       }
     }
@@ -1200,10 +1209,15 @@ export class Runtime {
         } catch (err) {
           console.warn("stop watcher probe failed (treated as not-stopped):", err);
         }
+        const tickAbort = new AbortController();
         const winner = await Promise.race([
           run.wait().then(() => "done" as const),
-          sleep(intervalMs).then(() => "tick" as const),
+          sleep(intervalMs, tickAbort.signal).then(
+            () => "tick" as const,
+            () => "done" as const,
+          ),
         ]);
+        tickAbort.abort();
         if (winner === "done") {
           return;
         }

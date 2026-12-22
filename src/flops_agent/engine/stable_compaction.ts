@@ -42,11 +42,27 @@ export class SummaryFoldTelemetry {
   initial_overflow = false;
 }
 
-function _canonicalJson(value: unknown): string {
+const _PYTHON_FLOAT_PARAMETER_KEYS = new Set<string>([
+  "cjk_chars_per_token",
+  "global_calibration",
+  "latin_chars_per_token",
+  "safety_margin",
+  "max_window_fraction",
+  "min_tail_window_fraction",
+  "min_window_fraction",
+]);
+
+function _canonicalJson(value: unknown, key?: string): string {
   if (value === null || value === undefined) {
     return "null";
   }
-  if (typeof value === "boolean" || typeof value === "number" || typeof value === "string") {
+  if (typeof value === "number") {
+    if (key && _PYTHON_FLOAT_PARAMETER_KEYS.has(key) && Number.isFinite(value) && Number.isInteger(value)) {
+      return `${value}.0`;
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "boolean" || typeof value === "string") {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
@@ -57,7 +73,7 @@ function _canonicalJson(value: unknown): string {
     return (
       "{" +
       keys
-        .map((k) => `${JSON.stringify(k)}:${_canonicalJson((value as Record<string, unknown>)[k])}`)
+        .map((k) => `${JSON.stringify(k)}:${_canonicalJson((value as Record<string, unknown>)[k], k)}`)
         .join(",") +
       "}"
     );
@@ -749,6 +765,8 @@ function _expand(
         user_msg_soft_trim_max_chars: config.user_msg_soft_trim_max_chars,
         user_latest_msg_min_chars: config.user_latest_msg_min_chars,
         user_msg_soft_trim_exempt_meta: config.user_msg_soft_trim_exempt_meta,
+        user_soft_trim_exempt_field: config.user_soft_trim_exempt_field,
+        user_soft_trim_exempt_predicate: config.user_soft_trim_exempt_predicate,
         toolcall_args_soft_trim_enabled: false,
         toolcall_args_soft_trim_max_chars: config.toolcall_args_soft_trim_max_chars,
         sanitize_tool_content: config.sanitize_tool_content,
@@ -999,6 +1017,8 @@ export function choose_recent_boundary(
     user_msg_soft_trim_max_chars: config.user_msg_soft_trim_max_chars,
     user_latest_msg_min_chars: config.user_latest_msg_min_chars,
     user_msg_soft_trim_exempt_meta: config.user_msg_soft_trim_exempt_meta,
+    user_soft_trim_exempt_field: config.user_soft_trim_exempt_field,
+    user_soft_trim_exempt_predicate: config.user_soft_trim_exempt_predicate,
     toolcall_args_soft_trim_enabled: config.toolcall_args_soft_trim_enabled,
     toolcall_args_soft_trim_max_chars: config.toolcall_args_soft_trim_max_chars,
     sanitize_tool_content: config.sanitize_tool_content,
@@ -1170,6 +1190,8 @@ export function plan_exact_boundary(
     user_msg_soft_trim_max_chars: config.user_msg_soft_trim_max_chars,
     user_latest_msg_min_chars: config.user_latest_msg_min_chars,
     user_msg_soft_trim_exempt_meta: config.user_msg_soft_trim_exempt_meta,
+    user_soft_trim_exempt_field: config.user_soft_trim_exempt_field,
+    user_soft_trim_exempt_predicate: config.user_soft_trim_exempt_predicate,
     toolcall_args_soft_trim_enabled: config.toolcall_args_soft_trim_enabled,
     toolcall_args_soft_trim_max_chars: config.toolcall_args_soft_trim_max_chars,
     sanitize_tool_content: config.sanitize_tool_content,

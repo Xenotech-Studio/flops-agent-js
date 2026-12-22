@@ -155,7 +155,7 @@ export class Runner {
               } catch (inner) {
                 if (inner instanceof CancelledError) {
                   if (this._cancel_settlement !== null && this._cancel_settlement.cancelled()) {
-                    throw inner;
+                    break;
                   }
                   continue;
                 }
@@ -460,7 +460,17 @@ export class Runner {
     if (this.runtime.llm === null) {
       throw new Error("Runtime has no llm configured");
     }
-    const reqWithSignal = signal ? { ...request, signal } : request;
+    const reqWithSignal: Record<string, unknown> = { ...request };
+    if (signal) {
+      // Non-enumerable so JSON.stringify(request) in custom clients never emits `"signal": {}`,
+      // while cooperative clients like OpenAIStreamClient can still read `request.signal`.
+      Object.defineProperty(reqWithSignal, "signal", {
+        value: signal,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+    }
     const stream = await this.runtime.llm.acompletion(reqWithSignal);
     const iterator = stream[Symbol.asyncIterator]();
     try {
@@ -473,18 +483,30 @@ export class Runner {
           throw new CancelledError();
         }
         const nextPromise = iterator.next();
-        const step = signal
-          ? await Promise.race([
+        nextPromise.catch(() => {});
+        let step: IteratorResult<StreamChunk>;
+        if (signal) {
+          let onAbort: (() => void) | null = null;
+          try {
+            step = await Promise.race([
               nextPromise,
               new Promise<never>((_, reject) => {
                 if (signal.aborted) {
                   reject(new CancelledError());
                 } else {
-                  signal.addEventListener("abort", () => reject(new CancelledError()), { once: true });
+                  onAbort = () => reject(new CancelledError());
+                  signal.addEventListener("abort", onAbort, { once: true });
                 }
               }),
-            ])
-          : await nextPromise;
+            ]);
+          } finally {
+            if (onAbort) {
+              signal.removeEventListener("abort", onAbort);
+            }
+          }
+        } else {
+          step = await nextPromise;
+        }
         if (step.done) {
           break;
         }
@@ -758,7 +780,7 @@ export class Runner {
     })();
 
     while (true) {
-      const delta = await queue.get();
+      const delta = await queue.get({ signal: this._drive_signal ?? undefined });
       if (delta === end) {
         break;
       }
@@ -785,12 +807,52 @@ export class Runner {
     if (interaction.waiter === null) {
       return resolved;
     }
-    for await (const [event, value] of interaction.waiter) {
-      if (event !== null && event !== undefined) {
-        await this.emit(event);
+    const iterator = interaction.waiter[Symbol.asyncIterator]();
+    const signal = this._drive_signal;
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          throw new CancelledError();
+        }
+        const nextPromise = iterator.next();
+        nextPromise.catch(() => {});
+        let step: IteratorResult<readonly [unknown, unknown]>;
+        if (signal) {
+          let onAbort: (() => void) | null = null;
+          try {
+            step = await Promise.race([
+              nextPromise,
+              new Promise<never>((_, reject) => {
+                if (signal.aborted) {
+                  reject(new CancelledError());
+                } else {
+                  onAbort = () => reject(new CancelledError());
+                  signal.addEventListener("abort", onAbort, { once: true });
+                }
+              }),
+            ]);
+          } finally {
+            if (onAbort) {
+              signal.removeEventListener("abort", onAbort);
+            }
+          }
+        } else {
+          step = await nextPromise;
+        }
+        if (step.done) {
+          break;
+        }
+        const [event, value] = step.value;
+        if (event !== null && event !== undefined) {
+          await this.emit(event);
+        }
+        if (value !== UNSET) {
+          resolved = value;
+        }
       }
-      if (value !== UNSET) {
-        resolved = value;
+    } finally {
+      if (typeof iterator.return === "function") {
+        Promise.resolve().then(() => iterator.return!()).catch(() => {});
       }
     }
     return resolved;

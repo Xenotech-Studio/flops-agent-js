@@ -25,18 +25,20 @@ export interface OpenSessionMessagesOptions extends DatabaseQueryOptions {
   meta?: Readonly<Record<string, unknown>> | null;
 }
 
+export type MaybePromise<T> = T | Promise<T>;
+
 export interface Database {
-  load_meta(session_id: string, options?: DatabaseQueryOptions): Record<string, unknown> | null;
-  load_messages(session_id: string, options?: LoadMessagesOptions): MessageDict[];
-  count_messages(session_id: string, options?: { owner_id?: string }): number;
-  append_messages(session_id: string, messages: MessageDict[], options?: DatabaseQueryOptions): void;
-  truncate_messages(session_id: string, options: { keep: number; owner_id?: string }): void;
-  replace_message?(session_id: string, index: number, message: MessageDict, options?: DatabaseQueryOptions): void;
-  patch_meta(session_id: string, fields: Record<string, unknown>, options?: DatabaseQueryOptions): void;
-  create_session(session_id: string, options?: { owner_id?: string; meta?: Record<string, unknown> | null }): void;
+  load_meta(session_id: string, options?: DatabaseQueryOptions): MaybePromise<Record<string, unknown> | null>;
+  load_messages(session_id: string, options?: LoadMessagesOptions): MaybePromise<MessageDict[]>;
+  count_messages(session_id: string, options?: { owner_id?: string }): MaybePromise<number>;
+  append_messages(session_id: string, messages: MessageDict[], options?: DatabaseQueryOptions): MaybePromise<void>;
+  truncate_messages(session_id: string, options: { keep: number; owner_id?: string }): MaybePromise<void>;
+  replace_message?(session_id: string, index: number, message: MessageDict, options?: DatabaseQueryOptions): MaybePromise<void>;
+  patch_meta(session_id: string, fields: Record<string, unknown>, options?: DatabaseQueryOptions): MaybePromise<void>;
+  create_session(session_id: string, options?: { owner_id?: string; meta?: Record<string, unknown> | null }): MaybePromise<void>;
   // Optional fast-path hooks supported by Runtime & sync_session
-  open_session_messages?(session_id: string, options?: OpenSessionMessagesOptions): MessageDict[];
-  synchronize_session?(session: Session, options?: { keys?: Readonly<Record<string, unknown>> | null }): number;
+  open_session_messages?(session_id: string, options?: OpenSessionMessagesOptions): MaybePromise<MessageDict[]>;
+  synchronize_session?(session: Session, options?: { keys?: Readonly<Record<string, unknown>> | null }): MaybePromise<number>;
 }
 
 export class InMemoryDatabase implements Database {
@@ -153,6 +155,13 @@ export class InMemoryDatabase implements Database {
   }
 }
 
+function _requireSync<T>(value: MaybePromise<T>, op: string): T {
+  if (value !== null && typeof value === "object" && typeof (value as PromiseLike<T>).then === "function") {
+    throw new TypeError(`sync_session() requires a synchronous Database (${op} returned a Promise); use Runtime.persist_session_delta() instead`);
+  }
+  return value as T;
+}
+
 /**
  * Synchronize an in-memory session to `database`, writing only deltas.
  */
@@ -163,28 +172,34 @@ export function sync_session(
 ): number {
   const keys = options?.keys ?? null;
   if (typeof database.synchronize_session === "function") {
-    return database.synchronize_session(session, { keys });
+    return _requireSync(database.synchronize_session(session, { keys }), "synchronize_session");
   }
   const session_id = session.session_id;
   const owner = session.owner_id;
-  const stored = database.count_messages(session_id, { owner_id: owner });
+  const stored = _requireSync(database.count_messages(session_id, { owner_id: owner }), "count_messages");
   const current = session.messages.length;
   if (current > stored) {
-    database.append_messages(session_id, session.messages.slice(stored), {
-      owner_id: owner,
-      keys,
-    });
+    _requireSync(
+      database.append_messages(session_id, session.messages.slice(stored), {
+        owner_id: owner,
+        keys,
+      }),
+      "append_messages",
+    );
     return current - stored;
   }
   if (current < stored) {
-    database.truncate_messages(session_id, { keep: current, owner_id: owner });
+    _requireSync(database.truncate_messages(session_id, { keep: current, owner_id: owner }), "truncate_messages");
     return current - stored;
   }
   if (current > 0 && typeof database.replace_message === "function") {
-    database.replace_message(session_id, current - 1, session.messages[current - 1]!, {
-      owner_id: owner,
-      keys,
-    });
+    _requireSync(
+      database.replace_message(session_id, current - 1, session.messages[current - 1]!, {
+        owner_id: owner,
+        keys,
+      }),
+      "replace_message",
+    );
   }
   return 0;
 }

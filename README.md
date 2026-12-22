@@ -1,10 +1,12 @@
 # `flops_agent_js`
 
-Native TypeScript/JavaScript port of the Python [`flops_agent`](https://github.com/Xenotech-Studio/flops-agent) v0.3.0 service-style agent kernel for runs, sessions, tools, streaming/SSE, suspension, cancellation, compaction, and recovery.
+Native TypeScript/JavaScript port of the Python [`flops_agent`](https://github.com/Xenotech-Studio/flops-agent) service-style agent kernel for runs, sessions, tools, streaming/SSE, suspension, cancellation, compaction, and recovery.
 
-- **Module layout & public contract**: mirrors `flops_agent` v0.3.0 (`crypto`, `engine`, `entities`, `executor`, `providers`, `safety`, `seams`, `tools`, `wire`, and top-level exports including `__version__ = "0.3.0"` and `__all__`).
+- **Published package vs. local source**: `flops_agent_js@0.3.0` is published on npm. Local commits in this repository add v0.4.0 kernel parity updates (`patch_session_meta`, `clear_session_suspended_if`, `user_soft_trim_exempt_field` / `user_soft_trim_exempt_predicate`, `tool_definitions` overrides, Python-identical `parameters_sha256`, async `Database` awaiting, and hardened cancellation/locking) that are **not yet published** in npm `0.3.0`.
+- **Module layout & public contract**: mirrors Python `flops_agent` (`crypto`, `engine`, `entities`, `executor`, `providers`, `safety`, `seams`, `tools`, `wire`, and top-level exports; Python's `flops_agent.realtime` subsystem is not yet implemented in JS/TS).
 - **TypeScript declarations included**: built with `"strict": true` and ships compiled ES modules alongside `.d.ts` type definitions for root and subpath exports.
 - **Zero runtime dependencies**: uses Node.js `>= 20.0.0` built-ins (`node:crypto`, `fetch`, `ReadableStream`).
+- **Unified trilingual docs**: see [https://flops-agent.xenotech.studio/docs](https://flops-agent.xenotech.studio/docs) (Python / JS / Rust).
 
 ## Installation
 
@@ -67,9 +69,9 @@ for await (const delivery of run) {
 }
 ```
 
-## Parity & Differences vs. Python `flops_agent` v0.3.0
+## Parity & Differences vs. Python `flops_agent` v0.4.0
 
-`flops_agent_js` aligns its module structure, public export names (all 95 `__all__` names), wire/SSE vocabulary, and core execution semantics with Python `flops_agent` v0.3.0, with explicit TypeScript/Node.js adaptations rather than claiming identical Python syntax:
+`flops_agent_js` aligns its module structure, public export names, wire/SSE vocabulary, and core execution semantics with Python `flops_agent` (published npm `0.3.0`, plus local source v0.4.0 kernel parity updates), with explicit TypeScript/Node.js adaptations rather than claiming identical Python syntax:
 
 - **Options objects**: Python keyword-only arguments are represented as trailing options objects with matching `snake_case` keys.
 - **Type-only protocol exports**: 15 Python `Protocol`/`TypedDict` names in `__all__` (`AgentEvent`, `Coalescer`, `Database`, `DispatchLedger`, `DispatchRecord`, `Inbox`, `Inspector`, `LLMStreamClient`, `Memory`, `OpenAIToolCall`, `RunStore`, `SessionStore`, `StreamChunk`, `ToolArguments`, `ToolExecutor`) are TypeScript type-only exports (erased at JS runtime); explicit runtime guards such as `isSteerableInbox` are provided where needed.
