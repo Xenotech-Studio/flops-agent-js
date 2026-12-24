@@ -10,6 +10,17 @@ export type { ToolExecutor } from "./executor.js";
 export { MemoryInbox, isSteerableInbox } from "./inbox.js";
 export type { Inbox, SteerableInbox } from "./inbox.js";
 export type { LLMStreamClient } from "./llm_client.js";
+export {
+  RealtimeClient,
+  RealtimeError,
+  RealtimeSession,
+  RealtimeSessionClosedError,
+  RealtimeSessionState,
+  RealtimeSessionStateError,
+  RealtimeUnsupportedOperationError,
+  WebSocketsTransportFactory,
+} from "./realtime_client.js";
+export type { RealtimeTransportFactory, RealtimeWebSocket } from "./realtime_client.js";
 export { RunMeta, InMemoryRunStore } from "./run_store.js";
 export type { RunStore } from "./run_store.js";
 export type { SessionStore } from "./session_store.js";

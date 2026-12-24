@@ -188,20 +188,65 @@ export function parse_callable_signature(fn: AnyCallable): ParsedCallableSignatu
 
   const parts = _splitTopLevelComma(cleaned);
 
-  // First parameter is destructured `{ a, b = 1, ...rest }`
+  // First parameter is destructured `{ a, b = 1, ...rest } = {}`
   if (parts[0] && parts[0].startsWith("{")) {
     const out: Array<{ name: string; has_default: boolean; is_rest: boolean }> = [];
     let has_object_rest = false;
-    const innerMatch = parts[0].match(/^\{([\s\S]*)\}/);
-    if (innerMatch && innerMatch[1]) {
-      const keys = _splitTopLevelComma(innerMatch[1]);
+    // Find the matching closing `}` of the outer destructuring pattern (never greedily match into `= { ... }`)
+    const firstPart = parts[0];
+    let depth = 0;
+    let inStr: string | null = null;
+    let closeBrace = -1;
+    for (let i = 0; i < firstPart.length; i++) {
+      const ch = firstPart[i]!;
+      if (inStr) {
+        if (ch === "\\" && i + 1 < firstPart.length) {
+          i += 1;
+        } else if (ch === inStr) {
+          inStr = null;
+        }
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === "`") {
+        inStr = ch;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          closeBrace = i;
+          break;
+        }
+      }
+    }
+    const inner = closeBrace > 0 ? firstPart.slice(1, closeBrace) : "";
+    if (inner) {
+      const keys = _splitTopLevelComma(inner);
       for (const kt of keys) {
         if (!kt) continue;
         if (kt.startsWith("...")) {
           has_object_rest = true;
           continue;
         }
-        const eqIdx = kt.indexOf("=");
+        // Find top-level `=` (depth 0, outside strings) so nested defaults like `{ x = 1 }` don't corrupt LHS
+        let eqIdx = -1;
+        let d = 0;
+        let s: string | null = null;
+        for (let i = 0; i < kt.length; i++) {
+          const ch = kt[i]!;
+          if (s) {
+            if (ch === "\\" && i + 1 < kt.length) i += 1;
+            else if (ch === s) s = null;
+            continue;
+          }
+          if (ch === "'" || ch === '"' || ch === "`") s = ch;
+          else if (ch === "(" || ch === "[" || ch === "{") d += 1;
+          else if (ch === ")" || ch === "]" || ch === "}") d -= 1;
+          else if (ch === "=" && d === 0) {
+            eqIdx = i;
+            break;
+          }
+        }
         const has_default = eqIdx >= 0;
         const lhs = (has_default ? kt.slice(0, eqIdx) : kt).trim();
         const colonIdx = lhs.indexOf(":");

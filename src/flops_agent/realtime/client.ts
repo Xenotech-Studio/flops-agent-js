@@ -259,7 +259,23 @@ class _Rfc6455WebSocket implements RealtimeWebSocket {
       this._buf = this._buf.subarray(offset + maskLen + payloadLen);
 
       if (opcode === 0x8) {
-        // Close frame
+        // Close frame (RFC 6455 §5.5.1 & §7.4.1)
+        if (payload.length === 1) {
+          // 1-byte close payload is a protocol error (1002)
+          if (this._readyState === 1) {
+            this._readyState = 2;
+            const errClose = Buffer.allocUnsafe(2);
+            errClose.writeUInt16BE(1002, 0);
+            this._sendRawFrame(0x8, errClose);
+          }
+          this._socket.destroy();
+          this._finishAbnormal(
+            new Error("Protocol error: 1-byte close frame"),
+            1002,
+            "protocol error",
+          );
+          return;
+        }
         let code = 1005;
         let reason = "";
         if (payload.length >= 2) {
@@ -268,19 +284,21 @@ class _Rfc6455WebSocket implements RealtimeWebSocket {
         }
         if (this._readyState === 1) {
           this._readyState = 2;
-          const echo = Buffer.allocUnsafe(2);
-          echo.writeUInt16BE(code === 1005 ? 1000 : code, 0);
+          const echo = payload.length >= 2 ? Buffer.allocUnsafe(2) : Buffer.alloc(0);
+          if (echo.length === 2) {
+            echo.writeUInt16BE(code, 0);
+          }
           this._sendRawFrame(0x8, echo);
         }
-        this._closeCode = code === 1005 ? 1000 : code;
+        this._closeCode = code;
         this._closeReason = reason;
         this._socket.end();
-        if (this._closeCode === 1000 || this._closeCode === 1001) {
+        if (code === 1000 || code === 1001 || (code === 1005 && this._localCleanClose)) {
           this._queueTerminal(null);
         } else {
           this._finishAbnormal(
-            new Error(reason || `WebSocket closed (${this._closeCode})`),
-            this._closeCode,
+            new Error(reason || `WebSocket closed (${code})`),
+            code,
             reason,
           );
         }
@@ -383,7 +401,7 @@ class _Rfc6455WebSocket implements RealtimeWebSocket {
     }
     if (this._readyState === 1) {
       this._readyState = 2;
-      const reasonBuf = Buffer.from(reason, "utf8").subarray(0, 123);
+      const reasonBuf = _truncateUtf8Bytes(reason, 123);
       const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
       payload.writeUInt16BE(code, 0);
       reasonBuf.copy(payload, 2);
@@ -445,9 +463,12 @@ export class WebSocketsTransportFactory implements RealtimeTransportFactory {
       }
     }
 
+    const rawHost = parsed.hostname;
+    const hostname =
+      rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
     const reqOpts: http.RequestOptions = {
       protocol: isSecure ? "https:" : "http:",
-      hostname: parsed.hostname,
+      hostname,
       port: parsed.port ? Number(parsed.port) : isSecure ? 443 : 80,
       path: `${parsed.pathname}${parsed.search}`,
       method: "GET",
@@ -522,14 +543,31 @@ function _extractExcCloseReason(exc: unknown): string {
   return typeof reason === "string" ? reason : "";
 }
 
-function _extractCleanLocalClose(
-  exc: unknown,
-  transportCode: number | null,
-  transportReason: string,
-): [number, string] | null {
-  const code = _extractExcCloseCode(exc) ?? transportCode;
+function _truncateUtf8Bytes(str: string, maxBytes: number): Buffer {
+  const full = Buffer.from(str, "utf8");
+  if (full.length <= maxBytes) {
+    return full;
+  }
+  let out = "";
+  let bytes = 0;
+  for (const ch of str) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > maxBytes) {
+      break;
+    }
+    out += ch;
+    bytes += chBytes;
+  }
+  return Buffer.from(out, "utf8");
+}
+
+function _extractCleanLocalClose(exc: unknown): [number, string] | null {
+  // Strictly inspect `exc` itself (matching Python `client.py:_extract_clean_local_close`),
+  // so unrelated programming/decoder errors (e.g. TypeError without a close code) are NEVER
+  // swallowed as clean local closes!
+  const code = _extractExcCloseCode(exc);
   if (code === 1000 || code === 1001) {
-    const reason = _extractExcCloseReason(exc) || transportReason;
+    const reason = _extractExcCloseReason(exc);
     return [code, reason];
   }
   return null;
@@ -1100,7 +1138,7 @@ export abstract class RealtimeSession {
         this._close_reason = "cancelled";
         throw err;
       }
-      const localClean = _extractCleanLocalClose(err, this._transport_close_code(err), this._transport_close_reason(err));
+      const localClean = _extractCleanLocalClose(err);
       if (localClean !== null && (this._state === "closing" || this._state === "closed")) {
         const [cleanCode, cleanReason] = localClean;
         const reason: RealtimeCloseReason = this._close_reason ?? "client_close";

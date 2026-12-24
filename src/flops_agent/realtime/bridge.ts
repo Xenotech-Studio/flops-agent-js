@@ -310,6 +310,13 @@ export class RealtimeSessionBridge implements AsyncIterable<RealtimeOutputEvent>
   private _side_queue: RealtimeOutputEvent[] = [];
   private _side_wake: _WakeSignal | null = null;
   private _events_consumer_active = false;
+  private _saved_session_iter: AsyncIterator<RealtimeOutputEvent> | null = null;
+  private _saved_next_box: {
+    settled: boolean;
+    res?: IteratorResult<RealtimeOutputEvent>;
+    err?: unknown;
+    hasErr?: boolean;
+  } | null = null;
   private _yielded_wb_keys = new Set<string>();
   private _all_emitted_wb_keys = new Set<string>();
 
@@ -899,6 +906,14 @@ export class RealtimeSessionBridge implements AsyncIterable<RealtimeOutputEvent>
     if (this._session !== null) {
       await this._session.close({ reason, code, detail });
     }
+    if (this._saved_session_iter !== null) {
+      const savedIter = this._saved_session_iter;
+      this._saved_session_iter = null;
+      this._saved_next_box = null;
+      if (typeof savedIter.return === "function") {
+        savedIter.return().catch(() => {});
+      }
+    }
 
     return new RealtimeCallSummary({
       call_id: this._call_id,
@@ -946,9 +961,41 @@ export class RealtimeSessionBridge implements AsyncIterable<RealtimeOutputEvent>
     this._events_consumer_active = true;
 
     const session = this._session;
-    const sessionIter = session.events()[Symbol.asyncIterator]();
-    let pendingNext: Promise<IteratorResult<RealtimeOutputEvent>> | null = null;
+    const sessionIter =
+      this._saved_session_iter ?? session.events()[Symbol.asyncIterator]();
+    this._saved_session_iter = null;
+    type NextBox = {
+      settled: boolean;
+      res?: IteratorResult<RealtimeOutputEvent>;
+      err?: unknown;
+      hasErr?: boolean;
+    };
+    let nextBox: NextBox | null = this._saved_next_box;
+    this._saved_next_box = null;
     let cancelWake: (() => void) | null = null;
+    let finishedNormally = false;
+
+    const armNextPull = () => {
+      if (nextBox !== null) {
+        return;
+      }
+      const box: NextBox = { settled: false };
+      nextBox = box;
+      // Attach EXACTLY ONE `.then` reaction per session pull (zero O(K) reaction accumulation on repeated wakes!).
+      sessionIter.next().then(
+        (res) => {
+          box.settled = true;
+          box.res = res;
+          this._side_wake?.set();
+        },
+        (err: unknown) => {
+          box.settled = true;
+          box.err = err;
+          box.hasErr = true;
+          this._side_wake?.set();
+        },
+      );
+    };
 
     try {
       while (true) {
@@ -962,25 +1009,17 @@ export class RealtimeSessionBridge implements AsyncIterable<RealtimeOutputEvent>
           }
         }
 
-        if (pendingNext === null) {
-          pendingNext = sessionIter.next();
-          // Prevent UnhandledPromiseRejection if consumer breaks before settling
-          pendingNext.catch(() => {});
+        armNextPull();
+        if (nextBox !== null && !nextBox.settled) {
+          const wakeWait = wake.waitCancellable();
+          cancelWake = wakeWait.cancel;
+          await wakeWait.promise;
+          cancelWake();
+          cancelWake = null;
         }
 
-        const wakeWait = wake.waitCancellable();
-        cancelWake = wakeWait.cancel;
-        const winner = await Promise.race([
-          pendingNext.then(
-            (res) => ({ kind: "next" as const, res, err: null as unknown }),
-            (err: unknown) => ({ kind: "next_err" as const, res: null, err }),
-          ),
-          wakeWait.promise.then(() => ({ kind: "wake" as const, res: null, err: null })),
-        ]);
-        cancelWake();
-        cancelWake = null;
-
-        if (winner.kind === "wake") {
+        // Drain any side events triggered by wake first
+        if (nextBox !== null && !nextBox.settled) {
           while (true) {
             const side_ev = this._pop_one_side_event();
             if (side_ev === null) {
@@ -993,14 +1032,17 @@ export class RealtimeSessionBridge implements AsyncIterable<RealtimeOutputEvent>
           continue;
         }
 
-        pendingNext = null;
-        if (winner.kind === "next_err") {
-          throw winner.err;
+        const settledBox = nextBox!;
+        nextBox = null;
+        if (settledBox.hasErr) {
+          finishedNormally = true;
+          throw settledBox.err;
         }
-        if (winner.res.done) {
+        if (settledBox.res!.done) {
+          finishedNormally = true;
           break;
         }
-        const event = winner.res.value;
+        const event = settledBox.res!.value;
 
         if (this._closing_or_ended) {
           if (event instanceof RealtimeSessionEnded) {
@@ -1076,23 +1118,24 @@ export class RealtimeSessionBridge implements AsyncIterable<RealtimeOutputEvent>
       }
       this._events_consumer_active = false;
       this._side_wake = null;
-      if (typeof sessionIter.return === "function") {
-        if (pendingNext === null) {
-          try {
-            await sessionIter.return();
-          } catch {
-            // ignore
+      if (finishedNormally || this._closing_or_ended || this._ended) {
+        this._saved_session_iter = null;
+        this._saved_next_box = null;
+        if (typeof sessionIter.return === "function") {
+          if (nextBox === null || nextBox.settled) {
+            try {
+              await sessionIter.return();
+            } catch {
+              // ignore
+            }
           }
-        } else {
-          // Do NOT deadlock consumer break() waiting on an idle socket recv_text();
-          // detach return() to run cleanly once the in-flight next() settles.
-          pendingNext.then(
-            () => {
-              sessionIter.return?.().catch(() => {});
-            },
-            () => {},
-          );
         }
+      } else {
+        // Early break while session is still open: preserve sessionIter & in-flight nextBox
+        // so a subsequent `bridge.events()` resumes cleanly without `RealtimeSessionStateError`
+        // AND without deadlocking on an idle socket recv_text()!
+        this._saved_session_iter = sessionIter;
+        this._saved_next_box = nextBox;
       }
     }
   }

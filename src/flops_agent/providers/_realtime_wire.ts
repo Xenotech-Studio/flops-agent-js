@@ -441,8 +441,8 @@ export class OpenAIDialectDecoder {
 
     if (ev_type === "response.done") {
       const resp = as_dict(obj["response"]);
-      const resp_id = as_str(resp["id"]) ?? as_str(obj["response_id"]);
-      const raw_status = as_str(resp["status"]) ?? "completed";
+      const resp_id = as_str(resp["id"]) || as_str(obj["response_id"]) || null;
+      const raw_status = as_str(resp["status"]) || "completed";
       const status: "completed" | "cancelled" | "incomplete" | "failed" | "in_progress" | "unknown" =
         raw_status === "completed" ||
         raw_status === "cancelled" ||
@@ -457,8 +457,8 @@ export class OpenAIDialectDecoder {
       if (status === "failed" && Object.keys(details).length > 0) {
         const err_obj = as_dict(details["error"]);
         if (Object.keys(err_obj).length > 0) {
-          const code = as_str(err_obj["code"]);
-          const msg = as_str(err_obj["message"]) ?? "response_failed";
+          const code = as_str(err_obj["code"]) || null;
+          const msg = as_str(err_obj["message"]) || "response_failed";
           const err_type = as_str(err_obj["type"]);
           const cls = this._error_policy.classify_provider_error({
             code,
@@ -490,10 +490,10 @@ export class OpenAIDialectDecoder {
 
     if (ev_type === "error") {
       const err = as_dict(obj["error"]);
-      const code = as_str(err["code"]) ?? as_str(obj["code"]);
-      const msg = as_str(err["message"]) ?? as_str(obj["message"]) ?? "provider_error";
-      const err_type = as_str(err["type"]);
-      const param = as_str(err["param"]);
+      const code = as_str(err["code"]) || as_str(obj["code"]) || null;
+      const msg = as_str(err["message"]) || as_str(obj["message"]) || "provider_error";
+      const err_type = as_str(err["type"]) || null;
+      const param = as_str(err["param"]) || null;
       const cls = this._error_policy.classify_provider_error({
         code,
         message: msg,
@@ -507,7 +507,7 @@ export class OpenAIDialectDecoder {
           action: cls.action,
           code,
           param,
-          event_id: as_str(err["event_id"]) ?? as_str(obj["event_id"]),
+          event_id: as_str(err["event_id"]) || as_str(obj["event_id"]) || null,
           raw: raw_mapping,
         }),
       ];

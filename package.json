@@ -188,6 +188,10 @@
       "types": "./dist/flops_agent/seams/llm_client.d.ts",
       "import": "./dist/flops_agent/seams/llm_client.js"
     },
+    "./seams/realtime_client": {
+      "types": "./dist/flops_agent/seams/realtime_client.d.ts",
+      "import": "./dist/flops_agent/seams/realtime_client.js"
+    },
     "./seams/session_store": {
       "types": "./dist/flops_agent/seams/session_store.d.ts",
       "import": "./dist/flops_agent/seams/session_store.js"

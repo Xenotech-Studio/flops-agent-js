@@ -1097,15 +1097,15 @@ function _project_internal(
   const start = Math.trunc(Number(state["tail_start"]));
   const field = identity_field_of(state);
   const lazy = options.lazy ?? null;
-  const prepared = lazy ? lazy.view : messages;
+  // Content digests (v1/v2) cover bodies across the boundary (including messages[tail_start - 1]):
+  // prepare everything upfront, matching Python `stable_compaction._project`.
+  const prepared = lazy ? (field !== null ? lazy.view : lazy.full()) : messages;
   const doCheck = options.check_history ?? true;
   if (doCheck) {
     const prefix_source: PrefixSource =
       options.prefix_messages !== undefined && options.prefix_messages !== null
         ? options.prefix_messages
-        : lazy && field === null
-          ? () => lazy.full()
-          : null;
+        : null;
     validate_history(state, prepared, {
       prefix_messages: prefix_source,
       prefix_verified: options.prefix_verified,

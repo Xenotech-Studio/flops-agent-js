@@ -128,8 +128,16 @@ export function kwargs_adapter(fn: AnyCallable): UnifiedToolHandler {
         firstParam !== undefined &&
         !firstParam.is_rest &&
         Object.prototype.hasOwnProperty.call(arguments_, firstParam.name);
+      const argKeys = Object.keys(arguments_);
+      const singleDefaultEmptyCall =
+        sig.kind === "positional" &&
+        sig.params.length === 1 &&
+        firstParam !== undefined &&
+        firstParam.has_default &&
+        argKeys.length === 0;
       const positionalObjectBag =
         !firstDirectlyNamed &&
+        !singleDefaultEmptyCall &&
         sig.kind === "positional" &&
         ((sig.params.length === 1 && _OBJECT_ARG_NAMES.has(firstParam!.name)) ||
           (sig.params.length === 2 &&
