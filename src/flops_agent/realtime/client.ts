@@ -522,6 +522,19 @@ function _extractExcCloseReason(exc: unknown): string {
   return typeof reason === "string" ? reason : "";
 }
 
+function _extractCleanLocalClose(
+  exc: unknown,
+  transportCode: number | null,
+  transportReason: string,
+): [number, string] | null {
+  const code = _extractExcCloseCode(exc) ?? transportCode;
+  if (code === 1000 || code === 1001) {
+    const reason = _extractExcCloseReason(exc) || transportReason;
+    return [code, reason];
+  }
+  return null;
+}
+
 export abstract class RealtimeSession {
   protected readonly _provider: string;
   protected readonly _model: string;
@@ -1086,6 +1099,29 @@ export abstract class RealtimeSession {
       if (err instanceof CancelledError) {
         this._close_reason = "cancelled";
         throw err;
+      }
+      const localClean = _extractCleanLocalClose(err, this._transport_close_code(err), this._transport_close_reason(err));
+      if (localClean !== null && (this._state === "closing" || this._state === "closed")) {
+        const [cleanCode, cleanReason] = localClean;
+        const reason: RealtimeCloseReason = this._close_reason ?? "client_close";
+        await this._ensure_transport_closed({
+          reason,
+          code: cleanCode,
+          detail: cleanReason,
+        });
+        if (this._state !== "closed") {
+          this._state = "closed";
+        }
+        if (!this._ended_emitted) {
+          this._ended_emitted = true;
+          yield new RealtimeSessionEnded({
+            reason,
+            code: cleanCode,
+            detail: cleanReason,
+            clean: true,
+          });
+        }
+        return;
       }
       this._state = "failed";
       this._close_reason = "error";

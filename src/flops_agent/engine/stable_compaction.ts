@@ -80,8 +80,8 @@ function _formatPythonNumber(value: number, forceFloat: boolean): string {
   if (Object.is(value, -0)) {
     return "-0.0";
   }
-  // Exact integers stay integers (e.g. {"safety_margin": 2} -> 2); non-integer floats match Python repr/json.dumps (e.g. 1e-5 -> 1e-05)
-  if (Number.isInteger(value) && Math.abs(value) < 1e21) {
+  // Exact safe integers stay integers (e.g. {"safety_margin": 2} -> 2); floats (including 1e-5 and >= 1e16) match Python repr/json.dumps
+  if (Number.isSafeInteger(value)) {
     return String(value);
   }
   return _formatPythonFloat(value);

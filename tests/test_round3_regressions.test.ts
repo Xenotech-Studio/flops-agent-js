@@ -296,10 +296,16 @@ describe("Round-3 JS blockers and majors", () => {
     expect(d1).toBe(d2);
     expect(d1).toBe("e6754c3763c90ee5805ac8b7b1f8b2e1bf0ec1326bb9681260544ac5daa18b11");
 
-    // Exact Python float digest match for 1e-5
+    // Exact Python float digest match for 1e-5, -0.0, and 1e16
     expect(
       stable_compaction.message_digest({ role: "user", content: [{ s: 1e-5 }] }),
     ).toBe("7f9796663436ef593c06908fd8f052169d8662fdb9d7c6cb1f386d2313206f22");
+    expect(
+      stable_compaction.message_digest({ role: "user", content: [{ s: -0.0 }] }),
+    ).toBe("db01671495c593598d3032c13e767eb9594de3571207b9d8b5be31cfd028b596");
+    expect(
+      stable_compaction.message_digest({ role: "user", content: [{ s: 1e16 }] }),
+    ).toBe("0c151046e597fa8c7fdd8d178040d457e1dde6883f7f0a8bd6d4b511409158ef");
 
     // plan() prepares each message at most once (N, not 2N)
     let calls = 0;
@@ -421,5 +427,57 @@ describe("Round-3 JS blockers and majors", () => {
     } finally {
       await srv.close();
     }
+  });
+
+  it("B-1 clean local close: custom transport throwing code 1000 during closing emits clean SessionEnded without Error", async () => {
+    let releaseRecv!: () => void;
+    const recvBlocked = new Promise<void>((r) => {
+      releaseRecv = r;
+    });
+    let closedCode: number | null = null;
+    const customFactory = {
+      async connect() {
+        return {
+          async send_text() {},
+          async recv_text(): Promise<string | null> {
+            await recvBlocked;
+            const err = new Error("local close 1000");
+            (err as unknown as Record<string, unknown>)["code"] = 1000;
+            (err as unknown as Record<string, unknown>)["reason"] = "client_done";
+            throw err;
+          },
+          async close(code = 1000) {
+            closedCode = code;
+            releaseRecv();
+          },
+          get close_code() {
+            return closedCode;
+          },
+          get close_reason() {
+            return "client_done";
+          },
+        };
+      },
+    };
+    const client = new OpenAIRealtimeClient({
+      model: "gpt-realtime",
+      api_key: "sk-clean",
+      transport: customFactory,
+    });
+    const session = await client.connect(new RealtimeSessionConfig());
+    const events: string[] = [];
+    let endedClean = false;
+    const iterPromise = (async () => {
+      for await (const ev of session.events()) {
+        events.push(ev.constructor.name);
+        if (ev instanceof RealtimeSessionEnded) endedClean = ev.clean;
+      }
+    })();
+    await new Promise((r) => setTimeout(r, 10));
+    await session.close({ reason: "client_close", code: 1000, detail: "client_done" });
+    await iterPromise;
+    expect(events).toEqual(["RealtimeSessionEnded"]);
+    expect(endedClean).toBe(true);
+    expect(session.state).toBe("closed");
   });
 });
