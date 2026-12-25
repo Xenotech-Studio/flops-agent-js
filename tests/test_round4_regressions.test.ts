@@ -27,6 +27,7 @@ import type * as net from "node:net";
 import { describe, expect, it } from "vitest";
 
 import {
+  AudioFormat,
   OpenAIRealtimeClient,
   RealtimeCapabilities,
   RealtimeErrorEvent,
@@ -333,6 +334,7 @@ describe("Round-4 JS regressions and parity fixes", () => {
         protocol_mode: "ga",
       }),
       error_policy: new RealtimeErrorPolicy(),
+      output_audio_format: new AudioFormat(),
     });
     const doneEvs = dec.decode_frame(
       JSON.stringify({
@@ -344,7 +346,7 @@ describe("Round-4 JS regressions and parity fixes", () => {
           status_details: { error: { code: "", message: "" } },
         },
       }),
-      new Set(),
+      { seeded_call_ids: new Set() },
     );
     const errEv = doneEvs.find((e) => e instanceof RealtimeErrorEvent) as RealtimeErrorEvent;
     const respDone = doneEvs.find((e) => e instanceof ResponseDone) as ResponseDone;
@@ -360,7 +362,7 @@ describe("Round-4 JS regressions and parity fixes", () => {
         event_id: "ev_top",
         error: { code: "", message: "", event_id: "" },
       }),
-      new Set(),
+      { seeded_call_ids: new Set() },
     );
     const topErr = topErrEvs[0] as RealtimeErrorEvent;
     expect(topErr.code).toBe("rate_limit_exceeded");

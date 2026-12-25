@@ -1,7 +1,7 @@
 /**
  * An installable runtime for service-oriented agents.
  *
- * Mirror of Python `flops_agent/__init__.py` (v0.3.0 public contract).
+ * Mirror of Python `flops_agent/__init__.py` (v0.4.0 public contract).
  */
 export { OpenAIStreamClient, OpenAIHttpError } from "./providers/openai.js";
 export type { OpenAIStreamClientOptions } from "./providers/openai.js";
@@ -220,7 +220,7 @@ import * as tools from "./tools/index.js";
 
 export { crypto, executor, realtime, tools };
 
-export const __version__ = "0.3.0";
+export const __version__ = "0.4.0";
 
 export const __all__: readonly string[] = [
   "OpenAIStreamClient",

@@ -14,8 +14,8 @@ describe("kernel contract parity", () => {
     expect(dupes).toEqual([]);
   });
 
-  it("exports version 0.3.0 and at least 55 public names", () => {
-    expect(fa.__version__).toBe("0.3.0");
+  it("exports version 0.4.0 and at least 55 public names", () => {
+    expect(fa.__version__).toBe("0.4.0");
     expect(fa.__all__.length).toBeGreaterThanOrEqual(55);
   });
 
