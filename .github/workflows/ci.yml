@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["20", "22", "24"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: yarn
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Typecheck
+        run: yarn typecheck
+
+      - name: Build ESM and type declarations
+        run: yarn build
+
+      - name: Run full test suite
+        run: yarn test
+
+      - name: Verify package tarball and isolated ESM install
+        run: |
+          set -euo pipefail
+          TMPD="$(mktemp -d)"
+          trap 'rm -rf "$TMPD"' EXIT
+
+          TGZ="$(npm pack --silent --pack-destination "$TMPD" | tail -n 1)"
+          mkdir -p "$TMPD/unpacked" "$TMPD/consumer"
+          tar -xzf "$TMPD/$TGZ" -C "$TMPD/unpacked"
+
+          if grep -rnE '(/home/ubuntu|/Users/|/root/|sk-[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|\.sqlite)' "$TMPD/unpacked/package" | head -n 10 | grep .; then
+            echo "::error::Forbidden local path, secret pattern, or database artifact detected in tarball"
+            exit 1
+          fi
+
+          cd "$TMPD/consumer"
+          printf '%s\n' '{"name":"flops-js-ci-consumer","version":"0.0.0","private":true,"type":"module"}' > package.json
+          npm install --no-audit --no-fund "$TMPD/$TGZ"
+
+          node --input-type=module - <<'EOF'
+          import assert from "node:assert/strict";
+          import {
+            Agent,
+            DefaultToolExecutor,
+            InMemoryDatabase,
+            InMemoryRunStore,
+            Query,
+            Runner,
+            Runtime,
+            TextDelta,
+            TextStreamChunk,
+            __version__,
+          } from "flops_agent_js";
+          import { WireCodec } from "flops_agent_js/wire";
+          import { aes_gcm_encrypt, aes_gcm_decrypt } from "flops_agent_js/crypto/aes";
+          import { plan, project } from "flops_agent_js/engine/stable_compaction";
+          import { RealtimeSessionBridge } from "flops_agent_js/realtime/bridge";
+          import * as realtimeSeam from "flops_agent_js/seams/realtime_client";
+
+          assert.equal(typeof WireCodec, "function");
+          assert.equal(typeof RealtimeSessionBridge, "function");
+          assert.equal(typeof plan, "function");
+          assert.equal(typeof project, "function");
+          assert.equal(realtimeSeam.__all__.length, 10);
+
+          const key = Buffer.alloc(32, 7);
+          const enc = aes_gcm_encrypt(Buffer.from("ci-smoke"), key);
+          assert.equal(aes_gcm_decrypt(enc, key).toString("utf8"), "ci-smoke");
+
+          class EchoClient {
+            async acompletion() {
+              return (async function* () {
+                yield new TextStreamChunk({ text: `Hello from flops_agent_js@${__version__}!` });
+              })();
+            }
+          }
+
+          const runtime = new Runtime({
+            agent: new Agent(),
+            llm: new EchoClient(),
+            database: new InMemoryDatabase(),
+            run_store: new InMemoryRunStore(),
+            executor: new DefaultToolExecutor(),
+            runner: Runner,
+            model: "echo-model",
+          });
+          const session = await runtime.load_session("ci-demo");
+          const run = runtime.start(session, Query.text("Hi"));
+          let out = "";
+          for await (const delivery of run) {
+            if (delivery.event instanceof TextDelta) out += delivery.event.text;
+          }
+          assert.equal(out, `Hello from flops_agent_js@${__version__}!`);
+          console.log("CI isolated tarball smoke test passed:", { version: __version__, node: process.version });
+          EOF

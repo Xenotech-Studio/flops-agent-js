@@ -1,0 +1,263 @@
+# Official npm Trusted Publishing (OIDC) workflow for flops_agent_js.
+#
+# Required one-time setup before first release:
+# 1. Host this repository on GitHub and set matching `repository.url` in package.json
+#    (e.g. "git+https://github.com/<owner>/<repo>.git") for public-repo provenance.
+# 2. On npmjs.com -> flops_agent_js -> Settings -> Trusted Publisher -> GitHub Actions:
+#      - Organization or user: <owner>
+#      - Repository:           <repo>
+#      - Workflow filename:    publish.yml
+#      - Environment name:     (leave blank unless you also add `environment:` below)
+# 3. Do NOT set NPM_TOKEN or NODE_AUTH_TOKEN secrets; npm CLI >= 11.5.1 uses GitHub OIDC automatically.
+
+name: Publish to npm
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run full verification and npm publish --dry-run without publishing"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify on minimum Node 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: yarn
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Typecheck, build, and run full test suite
+        run: |
+          yarn typecheck
+          yarn build
+          yarn test
+
+      - name: Verify package version matches __version__ and git tag
+        run: |
+          node --input-type=module - <<'EOF'
+          import assert from "node:assert/strict";
+          import fs from "node:fs";
+          import { __version__ } from "./dist/index.js";
+
+          const pkg = JSON.parse(fs.readFileSync("./package.json", "utf8"));
+          assert.equal(typeof pkg.version, "string");
+          assert.equal(pkg.version, __version__, `package.json version (${pkg.version}) != __version__ (${__version__})`);
+
+          const refType = process.env.GITHUB_REF_TYPE ?? "";
+          const refName = process.env.GITHUB_REF_NAME ?? "";
+          console.log(`package=${pkg.name}@${pkg.version} ref_type=${refType} ref_name=${refName}`);
+          if (refType === "tag") {
+            const expected = `v${pkg.version}`;
+            assert.equal(refName, expected, `Git tag ${refName} must match package version ${expected}`);
+          }
+          EOF
+
+      - name: Pack tarball, scan contents, and smoke-test isolated Node 20 install
+        run: |
+          set -euo pipefail
+          TMPD="$(mktemp -d)"
+          trap 'rm -rf "$TMPD"' EXIT
+
+          TGZ="$(npm pack --silent --pack-destination "$TMPD" | tail -n 1)"
+          mkdir -p "$TMPD/unpacked" "$TMPD/consumer"
+          tar -xzf "$TMPD/$TGZ" -C "$TMPD/unpacked"
+
+          if grep -rnE '(/home/ubuntu|/Users/|/root/|sk-[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|\.sqlite)' "$TMPD/unpacked/package" | head -n 10 | grep .; then
+            echo "::error::Forbidden local path, secret pattern, or database artifact detected in tarball"
+            exit 1
+          fi
+
+          cd "$TMPD/consumer"
+          printf '%s\n' '{"name":"flops-js-release-smoke","version":"0.0.0","private":true,"type":"module"}' > package.json
+          npm install --no-audit --no-fund "$TMPD/$TGZ"
+
+          node --input-type=module - <<'EOF'
+          import assert from "node:assert/strict";
+          import {
+            Agent,
+            DefaultToolExecutor,
+            InMemoryDatabase,
+            InMemoryRunStore,
+            Query,
+            Runner,
+            Runtime,
+            TextDelta,
+            TextStreamChunk,
+            __version__,
+          } from "flops_agent_js";
+          import { WireCodec } from "flops_agent_js/wire";
+          import { aes_gcm_encrypt, aes_gcm_decrypt } from "flops_agent_js/crypto/aes";
+          import { plan, project } from "flops_agent_js/engine/stable_compaction";
+          import { RealtimeSessionBridge } from "flops_agent_js/realtime/bridge";
+          import * as realtimeSeam from "flops_agent_js/seams/realtime_client";
+
+          assert.equal(typeof WireCodec, "function");
+          assert.equal(typeof RealtimeSessionBridge, "function");
+          assert.equal(typeof plan, "function");
+          assert.equal(typeof project, "function");
+          assert.equal(realtimeSeam.__all__.length, 10);
+
+          const key = Buffer.alloc(32, 7);
+          const enc = aes_gcm_encrypt(Buffer.from("release-smoke"), key);
+          assert.equal(aes_gcm_decrypt(enc, key).toString("utf8"), "release-smoke");
+
+          class EchoClient {
+            async acompletion() {
+              return (async function* () {
+                yield new TextStreamChunk({ text: `Hello from flops_agent_js@${__version__}!` });
+              })();
+            }
+          }
+
+          const runtime = new Runtime({
+            agent: new Agent(),
+            llm: new EchoClient(),
+            database: new InMemoryDatabase(),
+            run_store: new InMemoryRunStore(),
+            executor: new DefaultToolExecutor(),
+            runner: Runner,
+            model: "echo-model",
+          });
+          const session = await runtime.load_session("release-demo");
+          const run = runtime.start(session, Query.text("Hi"));
+          let out = "";
+          for await (const delivery of run) {
+            if (delivery.event instanceof TextDelta) out += delivery.event.text;
+          }
+          assert.equal(out, `Hello from flops_agent_js@${__version__}!`);
+          console.log("Isolated Node 20 tarball smoke test passed:", { version: __version__, out });
+          EOF
+
+  publish:
+    name: Publish to npm via Trusted Publishing (OIDC)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # Official npm Trusted Publishing (OIDC) requires Node >= 22.14.0 and npm >= 11.5.1.
+      # Do NOT configure NODE_AUTH_TOKEN / NPM_TOKEN; npm exchanges the GitHub OIDC token directly.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: yarn
+
+      - name: Ensure npm CLI >= 11.5.1 for Trusted Publishing
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'EOF'
+          import { execFileSync } from "node:child_process";
+          const cur = execFileSync("npm", ["-v"], { encoding: "utf8" }).trim();
+          const [maj, min, pat] = cur.split(".").map((n) => Number.parseInt(n, 10) || 0);
+          const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+          console.log(`Detected node ${process.version}, npm ${cur} (meets >=11.5.1: ${ok})`);
+          if (!ok) {
+            execFileSync("npm", ["install", "-g", "npm@latest"], { stdio: "inherit" });
+          }
+          EOF
+          echo "Active npm version: $(npm -v)"
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Guard against overwriting an already-published npm version
+        run: |
+          set -euo pipefail
+          PKG_NAME="$(node --input-type=module -e 'import fs from "node:fs"; console.log(JSON.parse(fs.readFileSync("./package.json","utf8")).name)')"
+          PKG_VERSION="$(node --input-type=module -e 'import fs from "node:fs"; console.log(JSON.parse(fs.readFileSync("./package.json","utf8")).version)')"
+          echo "Checking registry for ${PKG_NAME}@${PKG_VERSION}..."
+          if EXISTING="$(npm view "${PKG_NAME}@${PKG_VERSION}" version 2>/dev/null)" && [ -n "$EXISTING" ]; then
+            echo "::error::${PKG_NAME}@${PKG_VERSION} is already published on npm. Bump version before publishing."
+            exit 1
+          fi
+          echo "Confirmed ${PKG_NAME}@${PKG_VERSION} is not yet published on npm."
+
+      - name: Verify repository metadata for public-repo provenance
+        env:
+          REPO_IS_PRIVATE: ${{ github.event.repository.private }}
+          GH_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          node --input-type=module - <<'EOF'
+          import fs from "node:fs";
+          const pkg = JSON.parse(fs.readFileSync("./package.json", "utf8"));
+          const rawUrl = typeof pkg.repository === "string" ? pkg.repository : (pkg.repository?.url ?? "");
+          const norm = rawUrl.replace(/^git\+/, "").replace(/\.git$/, "").replace(/\/+$/, "").toLowerCase();
+          const expected = `https://github.com/${process.env.GH_REPOSITORY}`.toLowerCase();
+          const isPrivate = process.env.REPO_IS_PRIVATE === "true";
+          const isDryRun = process.env.DRY_RUN === "true";
+          console.log({ isPrivate, isDryRun, rawUrl: rawUrl || "(unset)", expected });
+          if (!isPrivate && norm !== expected) {
+            const msg = `package.json repository.url (${rawUrl || "missing"}) must match ${expected} (e.g. git+${expected}.git) for npm Trusted Publishing provenance on public GitHub repositories.`;
+            if (isDryRun) {
+              console.warn(`::warning::${msg}`);
+            } else {
+              console.error(`::error::${msg}`);
+              process.exit(1);
+            }
+          }
+          EOF
+
+      - name: Publish package to npm (OIDC Trusted Publishing)
+        env:
+          REPO_IS_PRIVATE: ${{ github.event.repository.private }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          # Ensure no stray token env vars interfere with npm OIDC Trusted Publishing
+          unset NPM_TOKEN NODE_AUTH_TOKEN YARN_NPM_AUTH_TOKEN || true
+
+          ARGS=(publish --access public)
+          if [ "${REPO_IS_PRIVATE}" != "true" ]; then
+            ARGS+=(--provenance)
+          fi
+          if [ "${DRY_RUN}" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+
+          echo "Running: npm ${ARGS[*]}"
+          npm "${ARGS[@]}"
+
+      - name: Verify published version is readable on npm registry
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          PKG_NAME="$(node --input-type=module -e 'import fs from "node:fs"; console.log(JSON.parse(fs.readFileSync("./package.json","utf8")).name)')"
+          PKG_VERSION="$(node --input-type=module -e 'import fs from "node:fs"; console.log(JSON.parse(fs.readFileSync("./package.json","utf8")).version)')"
+          for attempt in 1 2 3 4 5; do
+            if npm view "${PKG_NAME}@${PKG_VERSION}" name version dist.tarball --json 2>/dev/null | grep -q "\"${PKG_VERSION}\""; then
+              echo "Verified ${PKG_NAME}@${PKG_VERSION} is publicly readable on npm."
+              exit 0
+            fi
+            echo "Waiting for npm registry propagation (attempt ${attempt}/5)..."
+            sleep 5
+          done
+          echo "::error::Timed out waiting for ${PKG_NAME}@${PKG_VERSION} to appear on npm registry"
+          exit 1
