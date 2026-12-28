@@ -4,6 +4,14 @@
   "description": "Service-style agent kernel for runs, sessions, tools, suspension, realtime, compaction, and recovery (native TypeScript/JavaScript port of Python flops_agent v0.4.0)",
   "author": "Xenotech Studio",
   "license": "MIT",
+  "homepage": "https://flops-agent.xenotech.studio",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Xenotech-Studio/flops-agent-js.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Xenotech-Studio/flops-agent-js/issues"
+  },
   "keywords": [
     "agent",
     "llm",
